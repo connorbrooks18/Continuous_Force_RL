@@ -376,23 +376,37 @@ def run_logged(cmd: list[str], log_path: Path, *, cwd: Path | None = None, env=N
         log.flush()
         process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         pending = ""
-        while True:
-            chunk = os.read(process.stdout.fileno(), 4096)
-            if not chunk:
-                break
-            text = chunk.decode("utf-8", errors="replace")
-            sys.stdout.write(text)
-            sys.stdout.flush()
-            pending += text
-            *lines, pending = pending.split("\n")
-            for line in lines:
-                if not is_log_noise(line):
-                    log.write(line + "\n")
-            log.flush()
+
+        def pump() -> None:
+            nonlocal pending
+            while True:
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                pending += text
+                *lines, pending = pending.split("\n")
+                for line in lines:
+                    if not is_log_noise(line):
+                        log.write(line + "\n")
+                log.flush()
+
+        interrupted = False
+        try:
+            pump()
+        except KeyboardInterrupt:
+            # The child got the same Ctrl-C; let it finish its own cleanup (field_pull opens the
+            # gripper and writes its status) before this process acts on the interrupt.
+            interrupted = True
+            pump()
         if pending and not is_log_noise(pending):
             log.write(pending + "\n")
         code = process.wait()
-        log.write(f"--- {now_utc()} exit {code}: {cmd[0]} {' '.join(cmd[1:4])}\n")
+        log.write(f"--- {now_utc()} exit {code}{' (Ctrl-C)' if interrupted else ''}: {cmd[0]} {' '.join(cmd[1:4])}\n")
+    if interrupted:
+        raise KeyboardInterrupt
     return code
 
 
@@ -582,6 +596,10 @@ class Apple:
 # =============================================================================
 # the per-apple workflow
 # =============================================================================
+
+class PullsStopped(RuntimeError):
+    """The operator stopped the pull series (Ctrl-C); the gripper is open and the grasp is pending."""
+
 
 class GripperRecovered(RuntimeError):
     """The gripper dropped out mid-step and was reconnected and tested.
@@ -1314,10 +1332,16 @@ class FieldSession:
         write_json(plan_path, plan)
         status_path = Path(plan["status_path"])
         status_path.unlink(missing_ok=True)
-        code = run_logged(
-            [sys.executable, "-m", "real_robot_exps.field_pull", "--plan", str(plan_path)],
-            apple.dir / "log.txt", cwd=REPO_ROOT,
-        )
+        interrupted = False
+        try:
+            code = run_logged(
+                [sys.executable, "-m", "real_robot_exps.field_pull", "--plan", str(plan_path)],
+                apple.dir / "log.txt", cwd=REPO_ROOT,
+            )
+        except KeyboardInterrupt:
+            # Stopped between (or during) directions: field_pull has opened the gripper, so
+            # record what was done and go back to the grasp instead of quitting the session.
+            interrupted, code = True, 1
         status = read_json(status_path, {}) or {}
         completed = sorted(done | set(status.get("completed_directions", [])))
         apple.step("pulls")["completed_directions"] = completed
@@ -1328,10 +1352,14 @@ class FieldSession:
         if code != 0 or status.get("aborted"):
             # field_pull opened the gripper, so the next attempt needs a new grasp.
             apple.mark("grasp", "pending", reason="pull series aborted; gripper was opened")
+            if interrupted:
+                raise PullsStopped(
+                    f"pulls stopped with Ctrl-C; gripper was opened. Recorded directions: {completed}."
+                )
             if "User stopped" in str(status.get("error", "")):
                 c.say("!! The robot is in user stop: release the stop button (and unlock in Desk if "
                       "needed) before the new grasp.")
-            raise RuntimeError(
+            raise PullsStopped(
                 f"pull series stopped ({status.get('error', f'exit {code}')}); gripper was opened. "
                 f"Recorded directions: {completed}. Re-grasp and resume to continue."
             )
@@ -1350,8 +1378,8 @@ class FieldSession:
         ]
         if not robots:
             raise RuntimeError("no pull recordings to baseline")
-        c.say("The baseline replays every pull with nothing held. The gripper closes empty")
-        c.say("at the grasp pose, so the apple must be out of the gripper's path.")
+        c.say("The baseline replays every pull with nothing held and the gripper open,")
+        c.say("so the apple must be out of the gripper's path.")
         c.enter("Gripper open and clear of the apple (cut it or move it aside)")
         self.check_ee(apple, "gripper", "baseline")
         failed = []
@@ -1364,7 +1392,7 @@ class FieldSession:
                 "--actual-robot", str(files["robot"]),
                 "--output", str(files["baseline"]),
                 "--config", str(apple.dir / "config" / "robot_config.yaml"),
-                "--gripper", "closed",
+                "--gripper", "open",
             ]
             for override in self.overrides():
                 cmd += ["--override", override]
@@ -1421,6 +1449,17 @@ class FieldSession:
                 except (KeyboardInterrupt, EOFError):
                     apple.mark(name, "failed", error="interrupted")
                     raise
+                except PullsStopped as exc:
+                    apple.mark(name, "failed", error=f"PullsStopped: {exc}")
+                    c.say(f"\n!! {exc}")
+                    choice = c.choose(
+                        "What now?",
+                        {"g": "re-grasp the apple and pull the remaining directions", "q": "quit"},
+                        default="g",
+                    )
+                    if choice == "q":
+                        return False
+                    continue
                 except GripperRecovered as exc:
                     apple.mark(name, "failed", error=f"GripperRecovered: {exc}")
                     c.say(f"\nGripper reconnected: restarting step '{name}' from the beginning.")

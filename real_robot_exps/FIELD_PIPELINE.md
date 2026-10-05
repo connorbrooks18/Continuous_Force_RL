@@ -76,7 +76,7 @@ stop is 1 cm, so a 6 cm pull has 6 stops.
 | 4 | snapshots | let the apple hang → Enter; stretch the structure → Enter | **starts the detector** (runs until the pulls are done); takes both snapshots through it (median of 5 frames, plus a PNG) |
 | 5 | grasp | hand-guide the open gripper around the apple → Enter | closes the gripper, asks whether the grasp is firm |
 | 6 | pulls | confirm the plan | `field_pull`: for each direction: settle → post-grasp snapshot → slip check → pull + holds → return to the start pose. The apple stays held; the gripper opens at the end, or immediately on any error |
-| 7 | baseline | move the apple out of the gripper's path (cut it or hold it aside) → Enter | replays every pull from the recorded start joint angles with the gripper closed on nothing |
+| 7 | baseline | move the apple out of the gripper's path (cut it or hold it aside) → Enter | replays every pull from the recorded start joint angles with the gripper open |
 | 8 | measurements | enter apple diameter/height/mass, stem, spur and branch dimensions (and masses if weighed) | checks ranges, repeats the values back, computes radii and densities → `parts` |
 
 **One tool, one Desk profile.** The gripper stays mounted for the whole session,

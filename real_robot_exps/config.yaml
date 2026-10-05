@@ -82,7 +82,7 @@ control_gains:
   #pose_ki: [10, 10, 0.0, 0.0, 0.0, 0.0]  # [Fx, Fy, Fz, Tx, Ty, Tz] - Pose control ideal gains
   #pose_ki: [2.5, 2.5, 0.0, 0.0, 0.0, 0.0] # CHANGED FOR VIC -> these are pose/MATCH
   #pose_ki: [2.0, 2.0, 0.0, 0.0, 0.0, 0.0] pose/match/vic
-  pose_ki: [2.0, 2.0, 2.0, 0.0, 0.0, 0.0]
+  pose_ki: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
   pose_integral_clamp: 50.0                   # Anti-windup clamp on accumulated error
   pose_integral_reset_on_target: true         # Reset integral each policy step (true) or accumulate across steps (false)
 
@@ -122,7 +122,7 @@ control_gains:
   # Singularity damping for J M^-1 J^T inverse (Levenberg-Marquardt)
   # Adds lambda*I to prevent blow-up near kinematic singularities.
   # Set enabled=false to revert to undamped inverse.
-  singularity_damping_enabled: false
+  singularity_damping_enabled: true
   singularity_damping_lambda: 0.08
 
   # Partial inertia decoupling: compute separate 3x3 Lambda matrices for

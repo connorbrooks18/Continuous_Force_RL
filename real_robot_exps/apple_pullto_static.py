@@ -394,6 +394,11 @@ def load_gains_from_config(real_config: dict, device: str = "cpu") -> dict:
     partial_inertia_decoupling = gains_cfg.get('partial_inertia_decoupling', False)
     sep_ori = gains_cfg.get('sep_ori', False)
     pose_ki = torch.tensor(gains_cfg.get('pose_ki',  [2.0, 2.0, 2.0, 0.0, 0.0, 0.0]), device=device, dtype=torch.float32)
+    if not gains_cfg.get('enable_pose_integral', False):
+        # Off unless enabled. The compute process sums the pose error at 1 kHz and only resets it
+        # when new targets arrive, so a hold that stops sending targets (an operator prompt, a
+        # camera snapshot) winds it up to the clamp and the arm oscillates against the branch.
+        pose_ki = torch.zeros_like(pose_ki)
     pose_integral_clamp = gains_cfg.get('pose_integral_clamp', 50.0)
     pose_integral_reset_on_target = gains_cfg.get('pose_integral_reset_on_target', True)
 
