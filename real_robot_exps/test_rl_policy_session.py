@@ -31,12 +31,23 @@ class ScriptedConsole(Console):
         return self.answers.pop(0)
 
 
+REFLEX = RuntimeError("End control failed: ('error', 'libfranka: Move command aborted: motion aborted by reflex! "
+                      "[\"communication_constraints_violation\"]')")
+
+
 class FakeRobot:
-    def __init__(self, calls):
+    def __init__(self, calls, end_control_error=None):
         self.calls = calls
+        self.end_control_error = end_control_error
 
     def end_control(self):
         self.calls.append("end_control")
+        if self.end_control_error is not None:
+            err, self.end_control_error = self.end_control_error, None
+            raise err
+
+    def error_recovery(self):
+        self.calls.append("error_recovery")
 
 
 class FakeEnv:
@@ -53,8 +64,12 @@ class FakeEnv:
         self.calls.append("reset")
         return np.zeros(40, dtype=np.float32), {}
 
+    step_error = None
+
     def step(self, action):
         self.calls.append("step")
+        if self.step_error is not None:
+            raise self.step_error
         return np.zeros(40, dtype=np.float32), 0.0, False, False, {"vic_action": np.zeros(19), "env_action": np.zeros(13), "tcp_advance_m": -0.001}
 
     def close(self):
@@ -248,6 +263,34 @@ class KeypressStopTest(unittest.TestCase):
     def test_without_a_tty_never_stops(self):
         with KeypressStop(io.StringIO("x")) as stop:
             self.assertFalse(stop())
+
+
+class ReflexTest(unittest.TestCase):
+    def test_reflex_at_end_control_is_recovered_and_does_not_raise(self):
+        from real_robot_exps.rl_policy_env import end_control_safely
+        calls = []
+        end_control_safely(FakeRobot(calls, REFLEX), say=lambda *_: None)
+        self.assertEqual(calls, ["end_control", "error_recovery"])
+
+    def test_other_end_control_errors_still_raise(self):
+        from real_robot_exps.rl_policy_env import end_control_safely
+        with self.assertRaises(RuntimeError):
+            end_control_safely(FakeRobot([], RuntimeError("End control failed: timeout")), say=lambda *_: None)
+
+    def test_reflex_mid_run_still_saves_the_log_and_releases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session, calls, _ = _session(tmp, ["", "y", "n", ""])
+            session.env.step_error = REFLEX
+            self.assertEqual(session.run(), 0)
+            self.assertEqual(calls[-3:], ["env_close", "open", "air-off"])
+
+    def test_reflex_between_apples_recovers_and_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session, calls, _ = _session(tmp, ["", "y", "y", "", "", "y", "n", ""])
+            session.env.robot.end_control_error = REFLEX
+            self.assertEqual(session.run(), 0)
+            self.assertIn("error_recovery", calls)
+            self.assertEqual(calls.count("reset"), 2)
 
 
 if __name__ == "__main__":
