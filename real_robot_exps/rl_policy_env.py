@@ -112,6 +112,9 @@ class HarvestActionBounds:
     max_target_rot_offset_rad: float | None = None
     # [D17m] no-advance wall along the reset grip axis (see clamp_target_advance); None = off (v2b)
     max_advance_m: float | None = None
+    # cap on the commanded linear spring force |K_lin * (target - tcp)| (see clamp_commanded_force);
+    # None = off (checkpoints before v2d)
+    max_commanded_force_n: float | None = None
 
     def __post_init__(self) -> None:
         if self.max_advance_m is not None and not self.max_advance_m >= 0.0:
@@ -270,6 +273,21 @@ def clamp_target_advance(
     out = target.clone()
     s = torch.dot(target[0:3] - start_pos, axis)
     out[0:3] = target[0:3] - torch.clamp(s - float(max_advance_m), min=0.0) * axis
+    return out
+
+
+def clamp_commanded_force(
+    target: torch.Tensor, tcp: torch.Tensor, linear_k: torch.Tensor, max_force_n: float
+) -> torch.Tensor:
+    """Keep the commanded linear spring force ``K_lin * (target - tcp)`` (K along the TCP axes)
+    within ``max_force_n`` in norm, by pulling the target position toward the TCP. Orientation
+    is untouched."""
+    out = target.clone()
+    offset = target[0:3] - tcp[0:3]
+    offset_tool = rotate_wxyz(quat_conjugate(tcp[3:7]), offset)
+    force = float(torch.linalg.norm(linear_k * offset_tool))
+    if force > max_force_n and force > 0.0:
+        out[0:3] = tcp[0:3] + offset * (max_force_n / force)
     return out
 
 
@@ -625,8 +643,11 @@ class FrankaVicHarvestEnv(gym.Env):
         tcp_pose = torch.cat([self._snap.ee_pos, self._snap.ee_quat])
         target = integrate_delta_pose(self._target_pose, tool_delta_to_world(split.delta, tcp_pose[3:7]))
         target = leash_target_pose(target, tcp_pose, self.action_bounds)
+        if self.action_bounds.max_commanded_force_n is not None:
+            # [D17n] after the leash and before the wall, as in training (commanded K_lin, tool frame)
+            target = clamp_commanded_force(target, tcp_pose, split.linear_k, self.action_bounds.max_commanded_force_n)
         if self.action_bounds.max_advance_m is not None:
-            # [D17m] after the leash, as in training (origin = the reset TCP). The cage below shrinks
+            # [D17m] last of the training clamps (origin = the reset TCP). The cage below shrinks
             # the target toward that same pose, so it cannot take the target back past the wall.
             target = clamp_target_advance(
                 target, self._start_pose[0:3], grip_axis(self._start_pose[3:7]), self.action_bounds.max_advance_m
@@ -696,7 +717,7 @@ class FrankaVicHarvestEnv(gym.Env):
     def close(self) -> None:
         if self.robot is not None:
             try:
-                self.robot.end_control()
+                end_control_safely(self.robot)
             finally:
                 self.robot.shutdown()
                 self.robot = None
@@ -749,6 +770,30 @@ class KeypressStop:
 
 def new_rollout_log() -> dict[str, list]:
     return {"obs": [], "action": [], "env_action": [], "vic_action": [], "tcp_advance_m": [], "t": []}
+
+
+def is_reflex_error(exc: BaseException) -> bool:
+    """A libfranka abort (reflex, e.g. ``communication_constraints_violation``) reported by the
+    comm process: the arm has already stopped, and it needs ``error_recovery()`` before the next
+    motion."""
+    msg = str(exc).lower()
+    return isinstance(exc, RuntimeError) and ("reflex" in msg or "aborted" in msg)
+
+
+def end_control_safely(robot, say=print) -> None:
+    """``robot.end_control()``, except that a reflex that already stopped the arm is reported and
+    recovered from instead of raised (it would otherwise skip the release / air-off cleanup)."""
+    try:
+        robot.end_control()
+    except RuntimeError as exc:
+        if not is_reflex_error(exc):
+            raise
+        say(f"!! The arm stopped on a reflex: {exc}")
+        try:
+            robot.error_recovery()
+            say("Reflex cleared (automatic error recovery).")
+        except Exception as rec_exc:
+            say(f"!! Automatic error recovery failed ({rec_exc}); clear the error in Desk.")
 
 
 def run_rollout(

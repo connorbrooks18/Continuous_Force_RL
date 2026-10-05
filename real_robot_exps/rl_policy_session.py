@@ -45,6 +45,8 @@ from real_robot_exps.rl_policy_env import (
     FrankaVicHarvestEnv,
     HarvestPolicy,
     KeypressStop,
+    end_control_safely,
+    is_reflex_error,
     new_rollout_log,
     run_rollout,
     save_rollout_log,
@@ -149,10 +151,17 @@ class PolicySession:
         self.console.say("Starting torque mode at the grasped pose...")
         obs, _ = self.env.reset()
         with KeypressStop() as stop:  # the policy never terminates; the operator ends the run
-            return run_rollout(
-                self.policy, self.env, obs, self.args.steps, log,
-                allow_ood=self.args.allow_ood, say=self.console.say, should_stop=stop,
-            )
+            try:
+                return run_rollout(
+                    self.policy, self.env, obs, self.args.steps, log,
+                    allow_ood=self.args.allow_ood, say=self.console.say, should_stop=stop,
+                )
+            except RuntimeError as exc:
+                if not is_reflex_error(exc):
+                    raise
+                # The arm already stopped; the run is over. end_control_safely recovers it after.
+                self.console.say(f"!! Policy run ended by a reflex: {exc}")
+                return True
 
     # ------------------------------------------------------------------ driver
 
@@ -226,7 +235,7 @@ class PolicySession:
                     save_rollout_log(log, self.rollout_path(apple), say=c.say)
                     log = new_rollout_log()
                     apple += 1
-                    self.env.robot.end_control()  # hand-guiding needs torque mode off
+                    end_control_safely(self.env.robot, say=c.say)  # hand-guiding needs torque mode off
                     if not self.release():
                         return 1
                     c.say("F/T is calibrated again with the gripper free, before the next grasp.")
@@ -235,7 +244,7 @@ class PolicySession:
                 if c.choose("Reposition?", {"g": "open the gripper and redo the grasp", "q": "quit"},
                             default="g") == "q":
                     return 2
-                self.env.robot.end_control()  # hand-guiding needs torque mode off
+                end_control_safely(self.env.robot, say=c.say)  # hand-guiding needs torque mode off
                 self.gripper("open")
         finally:
             self.env.close()
