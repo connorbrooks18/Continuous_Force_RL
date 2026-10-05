@@ -173,8 +173,9 @@ class PullSeries:
 
             self.robot = FrankaInterface(self.config, device="cpu")
         kp = float(self.plan["kp"])
+        kp_rot = float(self.plan.get("kp_rot", 40.0))
         gains = load_gains_from_config(self.config, "cpu")
-        self.gains = update_gains(gains, [kp, kp, kp, 40, 40, 40], "cpu")
+        self.gains = update_gains(gains, [kp, kp, kp, kp_rot, kp_rot, kp_rot], "cpu")
 
     # -- helpers ---------------------------------------------------------------
     def _snapshot(self, label: str, output: Path) -> dict:
@@ -428,7 +429,7 @@ class PullSeries:
                 key: value.detach().cpu().tolist() if torch.is_tensor(value) else value
                 for key, value in self.gains.items()
             },
-            "robot_info": {"kp": float(plan["kp"])},
+            "robot_info": {"kp": float(plan["kp"]), "kp_rot": float(plan.get("kp_rot", 40.0))},
             "config_source": {
                 "path": str(plan["config_path"]),
                 "overrides": list(plan.get("overrides", [])),

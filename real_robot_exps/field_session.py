@@ -495,6 +495,7 @@ class Session:
             ),
             "overrides": list(args.override),
             "kp": float(args.kp),
+            "kp_rot": float(args.kp_rot),
             "distance_m": float(args.distance),
             "hold_duration_s": float(args.hold),
             "settle_sec": float(args.settle),
@@ -1265,6 +1266,8 @@ class FieldSession:
             "config_path": str(apple.dir / "config" / "robot_config.yaml"),
             "overrides": self.overrides(),
             "kp": s["kp"],
+            # sessions created before kp_rot existed were pulled at 40 Nm/rad
+            "kp_rot": s.get("kp_rot", 40.0),
             "distance_m": float(apple.data.get("pull_distance_m", s["distance_m"])),
             "stops": int(apple.data.get("pull_stops") or pull_stops(apple.data.get("pull_distance_m", s["distance_m"]))),
             "hold_duration_s": s["hold_duration_s"],
@@ -1297,7 +1300,7 @@ class FieldSession:
         remaining = [d for d in s["directions"] if d["index"] not in done]
         distance = self.ask_pull_distance(apple, resuming=bool(done))
         c.say(f"Plan: {len(remaining)} direction(s), {distance * 100:.1f} cm in {apple.data['pull_stops']} stops, "
-              f"kp={s['kp']:g}, {s['hold_duration_s']:g} s holds, {s['settle_sec']:g} s settle between directions")
+              f"kp={s['kp']:g} N/m, kp_rot={s.get('kp_rot', 40.0):g} Nm/rad, {s['hold_duration_s']:g} s holds, {s['settle_sec']:g} s settle between directions")
         for d in remaining:
             c.say(f"  d{d['index']:02d}: theta={d['theta']:.2f} phi={d['phi']:.2f} {d.get('name', '')}")
         if done:
@@ -1593,7 +1596,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "later apples default to the previous one). Default: all but Reserved")
     parser.add_argument("--directions", default=str(DEFAULT_DIRECTIONS))
     parser.add_argument("--override", action="append", default=[], help="Robot config override key.path=value")
-    parser.add_argument("--kp", type=float, default=250.0)
+    parser.add_argument("--kp", type=float, default=100.0, help="Translational stiffness [N/m]")
+    parser.add_argument("--kp-rot", type=float, default=10.0,
+                        help="Rotational stiffness [Nm/rad]; 40 made the wrist oscillate under load")
     parser.add_argument("--distance", type=float, default=0.04, help="Default pull distance [m]; each apple is asked (later apples default to the previous one)")
     parser.add_argument("--hold", type=float, default=1.0, help="Hold duration per stop [s]")
     parser.add_argument("--settle", type=float, default=5.0, help="Settle time at the start pose before each direction [s]")

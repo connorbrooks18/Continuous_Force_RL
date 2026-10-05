@@ -60,7 +60,7 @@ tags. `--redo tags` asks again and restarts the detector with the new selection.
 held. If a tag is hidden (in the first lab trial the gripper covered the apple tag for every
 pull, so nothing could be compiled), it asks you to re-grasp or continue anyway.
 
-Session settings (`--kp --distance --hold --settle --slip-threshold
+Session settings (`--kp --kp-rot --distance --hold --settle --slip-threshold
 --directions --config --override`) are fixed when the session is created and
 stored in `session.json`, so every apple in a session is collected the same way.
 Each apple's pull distance is asked at its pulls step, in whole centimetres: every
