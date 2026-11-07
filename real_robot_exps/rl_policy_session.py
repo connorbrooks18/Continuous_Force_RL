@@ -19,6 +19,7 @@ so a world-frame or mismatched checkpoint is refused up front (exit 2).
 
     python -m real_robot_exps.rl_policy_session --checkpoint <ckpt_dir>
     python -m real_robot_exps.rl_policy_session --checkpoint <ckpt_dir> --mock --mock-gripper   # dry run
+    python -m real_robot_exps.rl_policy_session --checkpoint <ckpt_dir> --no-gripper   # gripper never moved
 """
 
 from __future__ import annotations
@@ -80,21 +81,28 @@ class PolicySession:
         """``close`` / ``open`` through a fresh gripper_test process (see gripper_stack)."""
         if mode == "close":
             self.gripper_closed = True  # set before the call: a timed-out close may still have closed
-        if self.args.mock_gripper:
+        if self.args.no_gripper:
+            pass  # --no-gripper: nothing is ever sent, the operator handles the grasp
+        elif self.args.mock_gripper:
             self.console.say(f"[mock gripper] {mode}")
         else:
             try:
-                run_gripper_command(mode)
+                # --air-only: the fingers never move; close / open only switch the air
+                run_gripper_command({"close": "air-on", "open": "air-off"}.get(mode, mode) if self.args.air_only else mode)
             except (TimeoutError, RuntimeError) as exc:
                 raise GripperError(str(exc)) from exc
         if mode == "open":
             self.gripper_closed = False
 
+    @property
+    def manual_release(self) -> str:
+        return "python -m real_robot_exps.gripper_test air-off" if self.args.air_only else MANUAL_RELEASE
+
     def ensure_gripper_stack(self, *, force_restart: bool = False) -> None:
         """Kill stray gripper processes, launch one clean stack, then open the gripper and
         have the operator confirm it released. Raises if the controller doesn't come up."""
         c = self.console
-        if self.args.mock_gripper:
+        if self.args.mock_gripper or self.args.no_gripper:
             return
         if not self.args.no_gripper_stack:
             if not force_restart and self._stack is not None and self._stack.alive():
@@ -140,14 +148,17 @@ class PolicySession:
         # Before closing: the policy was trained seeing the apple/stem load at episode start.
         c.say("Calibrating F/T (gripper free)...")
         c.say(f"F/T bias: {np.round(self.env.calibrate_ft_bias(), 3)}")
+        if self.args.no_gripper:
+            c.enter("--no-gripper: grasp the apple yourself, then hands off the arm")
         self.gripper("close")
-        time.sleep(0.0 if self.args.mock_gripper else 2.0)
+        time.sleep(0.0 if self.args.mock_gripper or self.args.no_gripper else 2.0)
         if not c.yes("Is the apple within the grasp and held firmly?", default=True):
             self.gripper("open")
             raise GraspRejected("grasp not accepted; gripper reopened")
 
     def step_run_policy(self, log: dict) -> bool:
         """False if the start pose was refused as out of distribution (nothing commanded)."""
+        self.console.enter("Hands off the arm. Start torque mode and run the policy?")  # Ctrl+C aborts
         self.console.say("Starting torque mode at the grasped pose...")
         obs, _ = self.env.reset()
         with KeypressStop() as stop:  # the policy never terminates; the operator ends the run
@@ -190,25 +201,34 @@ class PolicySession:
     def release(self) -> bool:
         """Operator-confirmed open at the end. True if the gripper was opened."""
         c = self.console
+        if self.args.no_gripper:
+            c.enter("--no-gripper: release the apple yourself, then Enter")
+            self.gripper_closed = False
+            return True
         try:
             c.enter("Hold the apple (or have something under it); Enter opens the gripper")
             self.gripper("open")
             return True
         except (KeyboardInterrupt, EOFError):
-            c.say(f"\n!! Gripper still closed. Release it with: {MANUAL_RELEASE}")
+            c.say(f"\n!! Gripper still closed. Release it with: {self.manual_release}")
             return False
         except GripperError as exc:
-            c.say(f"!! open failed ({exc}). Release it with: {MANUAL_RELEASE}")
+            c.say(f"!! open failed ({exc}). Release it with: {self.manual_release}")
             return False
 
     def air_off(self) -> None:
-        """Switch the valve off directly. The node's release turns the air off on a timer
+        """Switch the valve off directly (no-op with --no-gripper). The node's release turns the air off on a timer
         *after* it has already answered (lfd_automatic_gripper.fingers_and_valve_reset),
         so stopping the stack right after an ``open`` would leave the air on."""
+        if self.args.no_gripper:
+            return
         try:
             self.gripper("air-off")
         except GripperError as exc:
             self.console.say(f"!! air-off failed ({exc}). Turn it off with: python -m real_robot_exps.gripper_test air-off")
+
+    def new_log(self) -> dict:
+        return new_rollout_log() | {"checkpoint": str(Path(self.args.checkpoint).expanduser().resolve())}
 
     def rollout_path(self, apple: int) -> Path:
         """``rollout.npz`` for the first apple, ``rollout_02.npz`` and so on after that."""
@@ -221,7 +241,7 @@ class PolicySession:
         c = self.console
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.ensure_gripper_stack()
-        log = new_rollout_log()
+        log = self.new_log()
         apple = 1
         try:
             while True:
@@ -233,7 +253,7 @@ class PolicySession:
                     if not c.yes("Move to the next apple?", default=False):
                         return 0
                     save_rollout_log(log, self.rollout_path(apple), say=c.say)
-                    log = new_rollout_log()
+                    log = self.new_log()
                     apple += 1
                     end_control_safely(self.env.robot, say=c.say)  # hand-guiding needs torque mode off
                     if not self.release():
@@ -272,6 +292,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-dir", default=f"~/policy_runs/{stamp}", help="gripper stack log + rollout.npz")
     p.add_argument("--log", default=None, help="rollout .npz path (default: <log-dir>/rollout.npz)")
     p.add_argument("--mock-gripper", action="store_true", help="mock the gripper (no ROS)")
+    p.add_argument("--air-only", action="store_true",
+                   help="fingers never move: grasp turns the air on, release turns it off")
+    p.add_argument("--no-gripper", action="store_true",
+                   help="never move the gripper (no stack, no close/open/air); you grasp and release by hand")
     p.add_argument("--no-gripper-stack", action="store_true",
                    help="don't launch the gripper controller (you started lfd_gripper.launch.py yourself)")
     p.add_argument("--gripper-ssid", default=DEFAULT_SSID, help="Wi-Fi hotspot SSID for the ESP32 gripper controller")

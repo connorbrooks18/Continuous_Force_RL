@@ -93,7 +93,8 @@ class FakePolicy:
 
 def _args(tmp, **overrides):
     base = dict(
-        log_dir=tmp, log=None, steps=3, allow_ood=False, mock_gripper=True, no_gripper_stack=False,
+        checkpoint=tmp, log_dir=tmp, log=None, steps=3, allow_ood=False, mock_gripper=True, no_gripper_stack=False,
+        no_gripper=False, air_only=False,
         ros_ws=tmp, gripper_ssid="s", gripper_password="p",
     )
     base.update(overrides)
@@ -117,8 +118,8 @@ def _session(tmp, answers, *, ood=(), **overrides):
 class PolicySessionTest(unittest.TestCase):
     def test_rejected_grasp_reopens_recalibrates_and_retries(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # hand-guide, "not held", retry, hand-guide, "held", no next apple, release Enter
-            session, calls, _ = _session(tmp, ["", "n", "r", "", "y", "n", ""])
+            # hand-guide, "not held", retry, hand-guide, "held", start, no next apple, release Enter
+            session, calls, _ = _session(tmp, ["", "n", "r", "", "y", "", "n", ""])
             self.assertEqual(session.run(), 0)
             self.assertEqual(
                 calls,
@@ -128,7 +129,7 @@ class PolicySessionTest(unittest.TestCase):
 
     def test_air_is_switched_off_before_the_gripper_stack_is_stopped(self):
         with tempfile.TemporaryDirectory() as tmp:
-            session, calls, _ = _session(tmp, ["", "y", "n", ""])
+            session, calls, _ = _session(tmp, ["", "y", "", "n", ""])
 
             class FakeStack:
                 def stop(self):
@@ -147,7 +148,7 @@ class PolicySessionTest(unittest.TestCase):
     def test_ood_start_pose_runs_nothing_and_regrasps_with_torque_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             ood = [[("d_pos.x", 1.0, 9.0)], []]
-            session, calls, _ = _session(tmp, ["", "y", "g", "", "y", "n", ""], ood=ood)
+            session, calls, _ = _session(tmp, ["", "y", "", "g", "", "y", "", "n", ""], ood=ood)
             self.assertEqual(session.run(), 0)
             first_reset = calls.index("reset")
             self.assertEqual(calls[first_reset:first_reset + 3], ["reset", "end_control", "open"])
@@ -155,7 +156,7 @@ class PolicySessionTest(unittest.TestCase):
 
     def test_interrupted_release_leaves_gripper_closed_and_says_how_to_open(self):
         with tempfile.TemporaryDirectory() as tmp:
-            session, calls, console = _session(tmp, ["", "y", "n"])  # no next apple; EOF at the release prompt
+            session, calls, console = _session(tmp, ["", "y", "", "n"])  # no next apple; EOF at the release prompt
             self.assertEqual(session.run(), 0)
             self.assertEqual(calls[-1], "env_close")  # no air-off: the apple is still held
             self.assertTrue(session.gripper_closed)
@@ -165,7 +166,7 @@ class PolicySessionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             # stack launch skipped (--no-gripper-stack) so only open_and_confirm runs on restart
             session, calls, _ = _session(
-                tmp, ["y", "", "", "y", "", "y", "n", ""], mock_gripper=False, no_gripper_stack=True,
+                tmp, ["y", "", "", "y", "", "y", "", "n", ""], mock_gripper=False, no_gripper_stack=True,
             )
             results = iter([None, TimeoutError("gripper_test close: Timeout"), None, None, None, None, None])
 
@@ -182,7 +183,7 @@ class PolicySessionTest(unittest.TestCase):
 
     def test_rollout_log_is_saved_in_log_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
-            session, _, _ = _session(tmp, ["", "y", "n", ""])
+            session, _, _ = _session(tmp, ["", "y", "", "n", ""])
             session.run()
             data = np.load(f"{tmp}/rollout.npz")
             self.assertEqual(data["action"].shape, (3, 13))
@@ -191,8 +192,8 @@ class PolicySessionTest(unittest.TestCase):
 
     def test_yes_to_next_apple_recalibrates_and_keeps_the_arm_up(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # grasp, yes next, release, grasp again, no next, release
-            session, calls, _ = _session(tmp, ["", "y", "y", "", "", "y", "n", ""])
+            # grasp, start, yes next, release, grasp again, start, no next, release
+            session, calls, _ = _session(tmp, ["", "y", "", "y", "", "", "y", "", "n", ""])
             self.assertEqual(session.run(), 0)
             self.assertEqual(
                 calls,
@@ -203,6 +204,16 @@ class PolicySessionTest(unittest.TestCase):
             )
             second = np.load(f"{tmp}/rollout_02.npz")
             self.assertEqual(second["action"].shape, (3, 13))
+
+    def test_no_gripper_sends_nothing_but_still_asks_for_a_hand_release_on_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # grasp, hand grasp, held, start, no next apple, hand release
+            session, calls, console = _session(tmp, ["", "", "y", "", "n", ""], no_gripper=True, mock_gripper=False)
+            with patch("real_robot_exps.rl_policy_session.run_gripper_command") as command:
+                self.assertEqual(session.run(), 0)
+            command.assert_not_called()
+            self.assertTrue(any("release the apple yourself" in line for line in console.output))
+            self.assertFalse(session.gripper_closed)
 
     def test_wrong_contract_checkpoint_is_refused_before_anything_starts(self):
         from real_robot_exps import rl_policy_session
@@ -233,7 +244,7 @@ class PolicySessionTest(unittest.TestCase):
                 return self.calls > 2
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(rl_policy_session, "KeypressStop", StopAfterTwo):
-            session, calls, console = _session(tmp, ["", "y", "n", ""], steps=50)
+            session, calls, console = _session(tmp, ["", "y", "", "n", ""], steps=50)
             self.assertEqual(session.run(), 0)
             self.assertEqual(calls.count("step"), 2)
             self.assertTrue(any("stopped by operator after 2 steps" in line for line in console.output))
@@ -279,14 +290,14 @@ class ReflexTest(unittest.TestCase):
 
     def test_reflex_mid_run_still_saves_the_log_and_releases(self):
         with tempfile.TemporaryDirectory() as tmp:
-            session, calls, _ = _session(tmp, ["", "y", "n", ""])
+            session, calls, _ = _session(tmp, ["", "y", "", "n", ""])
             session.env.step_error = REFLEX
             self.assertEqual(session.run(), 0)
             self.assertEqual(calls[-3:], ["env_close", "open", "air-off"])
 
     def test_reflex_between_apples_recovers_and_continues(self):
         with tempfile.TemporaryDirectory() as tmp:
-            session, calls, _ = _session(tmp, ["", "y", "y", "", "", "y", "n", ""])
+            session, calls, _ = _session(tmp, ["", "y", "", "y", "", "", "y", "", "n", ""])
             session.env.robot.end_control_error = REFLEX
             self.assertEqual(session.run(), 0)
             self.assertIn("error_recovery", calls)
