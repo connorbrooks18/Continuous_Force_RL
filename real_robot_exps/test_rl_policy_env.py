@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import torch
 
 from real_robot_exps import rl_policy_env as rpe
@@ -180,6 +181,55 @@ class EnvStepContractTest(unittest.TestCase):
         env.robot.get_state_snapshot.return_value = snap([0.4, 0.01, 0.303], [0.7071068, 0.0, 0.0, 0.7071068])
         *_, info = env.step(torch.zeros(13).numpy())
         self.assertAlmostEqual(info["tcp_advance_m"], 0.003, places=6)  # along the reset grip axis (+z_base)
+
+
+    def test_info_carries_the_robot_state(self):
+        env = self._env()
+        env.robot.get_state_snapshot.return_value = snap([0.4, 0.0, 0.3], [1.0, 0.0, 0.0, 0.0], ft=(1, 2, 3, 4, 5, 6))
+        *_, info = env.step(torch.zeros(13).numpy())
+        np.testing.assert_allclose(info["state"]["force_torque"], [1, 2, 3, 4, 5, 6])
+        np.testing.assert_allclose(info["state"]["tcp_pos"], [0.4, 0.0, 0.3], atol=1e-6)
+        self.assertEqual(info["state"]["joint_pos"].shape, (7,))
+
+    def test_set_policy_swaps_the_action_contract(self):
+        env = self._env()
+        walled = dataclasses.replace(BOUNDS, max_advance_m=0.0)
+        env.set_policy(MagicMock(action_bounds=walled, max_episode_steps=99))
+        self.assertIs(env.action_bounds, walled)
+        self.assertEqual(env.max_episode_steps, 99)
+        u = torch.zeros(13)
+        u[2] = 1.0  # +z_tool, into the tree: the new checkpoint's wall now holds it
+        sent = self._push(env, u, 5)
+        torch.testing.assert_close(sent.target_pos, T([0.4, 0.0, 0.3]), atol=1e-5, rtol=0)
+
+
+class RunRolloutEndTest(unittest.TestCase):
+    def _run(self, steps, step_returns, should_stop=None):
+        env, policy = MagicMock(), MagicMock()
+        env.action_bounds = BOUNDS
+        env.step.side_effect = step_returns
+        policy.out_of_distribution.return_value = []
+        policy.act.return_value = torch.zeros(13)
+        log = rpe.new_rollout_log()
+        rpe.run_rollout(policy, env, torch.zeros(40).numpy(), steps, log, say=lambda *_: None, should_stop=should_stop)
+        return log
+
+    @staticmethod
+    def _ret(terminated=False, truncated=False, **info):
+        base = {"vic_action": np.zeros(19), "env_action": np.zeros(13), "tcp_advance_m": 0.0,
+                "state": {"force_torque": np.arange(6.0)}}
+        return np.zeros(40), 0.0, terminated, truncated, base | info
+
+    def test_state_is_logged_per_step(self):
+        log = self._run(2, [self._ret(), self._ret()])
+        self.assertEqual(np.asarray(log["force_torque"]).shape, (2, 6))
+
+    def test_end_reasons(self):
+        self.assertEqual(self._run(2, [self._ret(), self._ret()])["end_reason"], "step_cap")
+        self.assertEqual(self._run(5, [self._ret(truncated=True)])["end_reason"], "episode_cap")
+        self.assertEqual(self._run(5, [self._ret(terminated=True, safety_violation="F > 60")])["end_reason"],
+                         "safety: F > 60")
+        self.assertEqual(self._run(5, [], should_stop=lambda: True)["end_reason"], "operator")
 
 
 class RunRolloutWallTest(unittest.TestCase):

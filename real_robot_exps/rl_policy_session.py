@@ -277,20 +277,15 @@ class PolicySession:
                     self._stack.stop()
 
 
-def build_parser() -> argparse.ArgumentParser:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--checkpoint", required=True, help="checkpoint dir (ckpt_<timestep>/, agent.pt + meta.json)")
+def add_run_args(p: argparse.ArgumentParser) -> None:
+    """Robot, controller and gripper flags shared with policy_eval_session."""
     p.add_argument("--config", default=str(REPO_ROOT / "real_robot_exps" / "config.yaml"))
-    p.add_argument("--steps", type=int, default=200)
     p.add_argument("--mock", action="store_true", help="mock the arm (mock_pylibfranka)")
     p.add_argument("--control-rate-hz", type=float, default=60.0)
     p.add_argument("--cage-pos-m", type=float, default=0.12)
     p.add_argument("--cage-rot-rad", type=float, default=0.5)
     p.add_argument("--allow-ood", action="store_true",
                    help="run even if the start pose is outside the training distribution")
-    p.add_argument("--log-dir", default=f"~/policy_runs/{stamp}", help="gripper stack log + rollout.npz")
-    p.add_argument("--log", default=None, help="rollout .npz path (default: <log-dir>/rollout.npz)")
     p.add_argument("--mock-gripper", action="store_true", help="mock the gripper (no ROS)")
     p.add_argument("--air-only", action="store_true",
                    help="fingers never move: grasp turns the air on, release turns it off")
@@ -301,6 +296,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gripper-ssid", default=DEFAULT_SSID, help="Wi-Fi hotspot SSID for the ESP32 gripper controller")
     p.add_argument("--gripper-password", default=DEFAULT_PASSWORD, help="Wi-Fi hotspot password")
     p.add_argument("--ros-ws", default=str(DEFAULT_ROS_WS))
+
+
+def build_env(args, policy: HarvestPolicy) -> FrankaVicHarvestEnv:
+    config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    if args.mock:
+        config.setdefault("robot", {})["use_mock"] = True
+    return FrankaVicHarvestEnv(
+        config, policy.action_bounds, policy.max_episode_steps,
+        cage_pos_m=args.cage_pos_m, cage_rot_rad=args.cage_rot_rad,
+        control_rate_hz=args.control_rate_hz,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--checkpoint", required=True, help="checkpoint dir (ckpt_<timestep>/, agent.pt + meta.json)")
+    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--log-dir", default=f"~/policy_runs/{stamp}", help="gripper stack log + rollout.npz")
+    p.add_argument("--log", default=None, help="rollout .npz path (default: <log-dir>/rollout.npz)")
+    add_run_args(p)
     return p
 
 
@@ -311,14 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:  # rl_policy_env.load_actor_checkpoint's contract checks
         print(f"Refusing checkpoint: {exc}")
         return 2
-    config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    if args.mock:
-        config.setdefault("robot", {})["use_mock"] = True
-    env = FrankaVicHarvestEnv(
-        config, policy.action_bounds, policy.max_episode_steps,
-        cage_pos_m=args.cage_pos_m, cage_rot_rad=args.cage_rot_rad,
-        control_rate_hz=args.control_rate_hz,
-    )
+    env = build_env(args, policy)
     session = PolicySession(args, policy=policy, env=env)
     try:
         return session.run()

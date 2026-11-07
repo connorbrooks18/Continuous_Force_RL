@@ -587,9 +587,26 @@ class FrankaVicHarvestEnv(gym.Env):
         self._snap: StateSnapshot | None = None
         self._ft_calibrated = False
 
+    def set_policy(self, policy: "HarvestPolicy") -> None:
+        """Switch to another checkpoint's action contract (bounds, wall, force clamp, episode
+        length) on the same robot connection. Call between episodes, before ``reset()``."""
+        self.action_bounds = policy.action_bounds
+        self.action_scaler = HarvestActionScaler(policy.action_bounds)
+        self.max_episode_steps = int(policy.max_episode_steps)
+
     def _connect(self) -> None:
         if self.robot is None:
             self.robot = FrankaInterface(self._config, device="cpu")
+
+    def connect(self) -> FrankaInterface:
+        """The robot connection, opened on first use (also done by ``calibrate_ft_bias``)."""
+        self._connect()
+        return self.robot
+
+    @property
+    def start_pose(self) -> torch.Tensor | None:
+        """[7] TCP pos + quat_wxyz captured at the last ``reset()`` (the episode origin)."""
+        return self._start_pose
 
     def _obs(self, snap: StateSnapshot) -> np.ndarray:
         obs = build_tool_actor_obs(snap, self._start_pose, self._target_pose, self._last_action)
@@ -669,6 +686,7 @@ class FrankaVicHarvestEnv(gym.Env):
             # [D17m] TCP travel since reset along the reset grip axis (+ = into the tree); the wall
             # bounds the target, compliance can still carry the TCP a little past it
             "tcp_advance_m": float(torch.dot(snap.ee_pos - self._start_pose[0:3], grip_axis(self._start_pose[3:7]))),
+            "state": snapshot_record(snap),
         }
         try:
             self.robot.check_safety(snap)
@@ -768,6 +786,21 @@ class KeypressStop:
             self._saved = None
 
 
+def snapshot_record(snap: StateSnapshot) -> dict[str, Any]:
+    """The robot state worth keeping from one snapshot, as numpy, with both clocks: monotonic
+    (orders samples within a run) and wall (lines the data up with the trial video)."""
+    return {
+        "t_mono": time.monotonic(),
+        "t_wall": time.time(),
+        "tcp_pos": snap.ee_pos.detach().cpu().numpy(),
+        "tcp_quat": snap.ee_quat.detach().cpu().numpy(),
+        "force_torque": snap.force_torque.detach().cpu().numpy(),
+        "joint_pos": snap.joint_pos.detach().cpu().numpy(),
+        "joint_vel": snap.joint_vel.detach().cpu().numpy(),
+        "tau_ext": snap.tau_ext_hat_filtered.detach().cpu().numpy(),
+    }
+
+
 def new_rollout_log() -> dict[str, list]:
     return {"obs": [], "action": [], "env_action": [], "vic_action": [], "tcp_advance_m": [], "t": []}
 
@@ -833,6 +866,7 @@ def run_rollout(
     for t in range(steps):
         if should_stop is not None and should_stop():
             say(f"stopped by operator after {t} steps")
+            log["end_reason"] = "operator"
             break
         action = policy.act(torch.as_tensor(obs, dtype=torch.float32))
         log["obs"].append(obs)
@@ -842,13 +876,18 @@ def run_rollout(
         log["vic_action"].append(info["vic_action"])
         log["tcp_advance_m"].append(info["tcp_advance_m"])
         log["t"].append(time.monotonic() - t0)
+        for key, value in info.get("state", {}).items():
+            log.setdefault(key, []).append(value)
         say(
             f"step {t:4d} action={np.round(action.numpy(), 3)} "
             f"d_pos={np.round(obs[:3], 4)} ft={np.round(obs[15:21], 2)} adv={1000 * info['tcp_advance_m']:+.1f}mm"
         )
         if terminated or truncated:
             say(f"episode ended: terminated={terminated} truncated={truncated} {info.get('safety_violation', '')}")
+            log["end_reason"] = f"safety: {info.get('safety_violation', '')}" if terminated else "episode_cap"
             break
+    else:
+        log["end_reason"] = "step_cap"
     return True
 
 
