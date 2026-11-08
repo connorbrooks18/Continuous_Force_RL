@@ -124,9 +124,9 @@ class FakePolicy:
         return torch.zeros(13)
 
 
-# setup entry (spur, angles, notes), build, hand-guide, then per trial: [drive back], place apple,
-# held, run, outcome, note, open
-FIRST = ["S1", "45", "0", "", "", ""]
+# setup entry (spur id, apple id, primary-spur angle, spur-stem angle, notes), build, hand-guide,
+# then per trial: [drive back], place apple, held, run, outcome, note, open
+FIRST = ["S1", "A1", "45", "0", "", "", ""]
 TRIAL_AT_Q0 = ["", "y", "", "d", "", ""]
 TRIAL = [""] + TRIAL_AT_Q0
 
@@ -183,7 +183,8 @@ class EvalSessionTest(unittest.TestCase):
         self.assertEqual([c for c in calls if isinstance(c, tuple) and c[0] == "move"], [("move", (0.1,) * 7, 5.0)])
         self.assertLess(calls.index("calibrate"), calls.index("close"))
         setup = json.loads((self.tmp / "runs" / "s" / "C01" / "setup.json").read_text())
-        self.assertEqual((setup["spur"], setup["spur_angle_deg"], setup["stem_angle_deg"]), ("S1", 45.0, 0.0))
+        self.assertEqual((setup["spur_id"], setup["apple_id"], setup["primary_spur_angle_deg"], setup["spur_stem_angle_deg"]),
+                         ("S1", "A1", 45.0, 0.0))
         data = np.load(self.tmp / "runs" / "s" / "C01" / "sysid_r1.npz")
         self.assertEqual(data["action"].shape, (3, 13))
         phases = list(data["state_phase"])
@@ -195,6 +196,22 @@ class EvalSessionTest(unittest.TestCase):
         self.assertEqual(attempts[0]["end_reason"], "step_cap")
         with (self.tmp / "runs" / "s" / "trials.csv").open() as stream:
             self.assertEqual(len(list(csv.DictReader(stream))), 2)
+
+    def test_a_repeated_structure_is_flagged_and_can_be_reentered(self):
+        # C01 as usual; C02 first typed as the same structure (spur ids compared case-insensitively),
+        # refused, then entered as a different one
+        c02 = ["s1", "A1", "45", "0", "n", "S2", "A1", "45", "0", "", "", ""]
+        session, _ = self._session(FIRST + TRIAL_AT_Q0 + TRIAL + c02 + TRIAL_AT_Q0 + TRIAL, setups_total=2)
+        self.assertEqual(session.run(), 0)
+        self.assertTrue(any("Same structure as C01" in line for line in session.console.output))
+        c02_setup = json.loads((self.tmp / "runs" / "s" / "C02" / "setup.json").read_text())
+        self.assertEqual(c02_setup["spur_id"], "S2")
+
+    def test_a_repeat_can_be_kept_on_purpose(self):
+        c02 = ["S1", "A1", "45", "0", "y", "", "", ""]
+        session, _ = self._session(FIRST + TRIAL_AT_Q0 + TRIAL + c02 + TRIAL_AT_Q0 + TRIAL, setups_total=2)
+        self.assertEqual(session.run(), 0)
+        self.assertEqual(json.loads((self.tmp / "runs" / "s" / "C02" / "setup.json").read_text())["spur_id"], "S1")
 
     def test_first_policy_alternates_between_setups(self):
         self.assertEqual(policy_order(1), ("sysid", "wide"))
@@ -237,7 +254,7 @@ class EvalSessionTest(unittest.TestCase):
         self.assertEqual((first["outcome"], first["end_reason"]), ("aborted", "ood_refused"))
 
     def test_arm_not_in_execution_mode_is_rechecked(self):
-        session, calls = self._session(FIRST[:5] + ["", "r"] + TRIAL_AT_Q0 + TRIAL)
+        session, calls = self._session(FIRST[:6] + ["", "r"] + TRIAL_AT_Q0 + TRIAL)
         session.env.robot.refresh_errors = [RuntimeError("robot in manual mode")]
         self.assertEqual(session.run(), 0)
         self.assertEqual(calls.count("refresh"), 2)

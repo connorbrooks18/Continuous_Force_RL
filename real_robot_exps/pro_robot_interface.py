@@ -739,27 +739,38 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
                 target_q = np.array(cmd[1], dtype=np.float64)
                 duration_sec = cmd[2]
 
-                ctrl = robot.start_joint_position_control(ControllerMode.JointImpedance)
-                state, _ = ctrl.readOnce()
-                start_q = np.array(state.q)
-
-                n_steps = int(duration_sec * 1000)
-                for i in range(n_steps):
-                    alpha = 0.5 * (1.0 - math.cos(math.pi * (i + 1) / n_steps))
-                    interp_q = (1.0 - alpha) * start_q + alpha * target_q
-
-                    jcmd = JointPositions(interp_q.tolist())
-                    if i == n_steps - 1:
-                        jcmd.motion_finished = True
-                        ctrl.writeOnce(jcmd)
-                        break
-                    ctrl.writeOnce(jcmd)
+                try:
+                    ctrl = robot.start_joint_position_control(ControllerMode.JointImpedance)
                     state, _ = ctrl.readOnce()
+                    start_q = np.array(state.q)
 
-                ctrl = None
-                robot.stop()
-                time.sleep(0.5)
-                response_queue.put(("move_done", None))
+                    n_steps = int(duration_sec * 1000)
+                    for i in range(n_steps):
+                        alpha = 0.5 * (1.0 - math.cos(math.pi * (i + 1) / n_steps))
+                        interp_q = (1.0 - alpha) * start_q + alpha * target_q
+
+                        jcmd = JointPositions(interp_q.tolist())
+                        if i == n_steps - 1:
+                            jcmd.motion_finished = True
+                            ctrl.writeOnce(jcmd)
+                            break
+                        ctrl.writeOnce(jcmd)
+                        state, _ = ctrl.readOnce()
+
+                    ctrl = None
+                    robot.stop()
+                    time.sleep(0.5)
+                    response_queue.put(("move_done", None))
+                except Exception as e:  # e.g. a reflex mid-move: report it instead of leaving the caller waiting
+                    sys.stdout.write(f"[COMM PROCESS] Joint move failed: {e}\r\n")
+                    sys.stdout.flush()
+                    try:
+                        ctrl = None
+                        robot.stop()
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+                    response_queue.put(("error", str(e)))
 
             elif cmd[0] == "calibrate_ft":
                 try:

@@ -20,6 +20,8 @@ from pathlib import Path
 
 import numpy as np
 
+from real_robot_exps.policy_eval_session import describe_structure
+
 
 def detach_step(force_torque: np.ndarray, drop: float = 0.5, window: int = 10) -> int | None:
     """1-based policy step of detachment, or None when the force shows no clear drop."""
@@ -110,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
                 ts = [t for t in trials if t["setup"] == setup and t["policy"] == policy]
                 cells.append(f"{policy} {sum(t['success'] for t in ts)}/{len(ts)}")
             info = next(t["setup_info"] for t in trials if t["setup"] == setup)
-            print(f"  C{setup:02d} (spur {info.get('spur')}, {info.get('spur_angle_deg')}/{info.get('stem_angle_deg')} deg): "
+            print(f"  C{setup:02d} ({describe_structure(info)}): "
                   + "  ".join(cells))
     if args.csv:
         fields = ["setup", "policy", "rep", "outcome", "success", "peak_force_n", "peak_torque_nm",

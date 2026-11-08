@@ -1,6 +1,7 @@
 """Real-world policy comparison (paper Sec. VIII-D): Sys-ID DR vs Wide DR on the lab proxy.
 
-Every fruiting-system setup (C01..C45: spur, spur angle, stem angle) gets ``--reps`` trials per
+Every fruiting-system setup (C01..C45: spur id, apple id, primary-spur angle, spur-stem angle;
+a repeat of an earlier setup's structure is flagged) gets ``--reps`` trials per
 policy, blocked (A A A, then B B B), with the first policy alternating from one setup to the next.
 
 Per setup
@@ -324,18 +325,43 @@ class EvalSession:
             row = self.setups[setup - 1] if setup <= len(self.setups) else {}
             if row:
                 c.say(f"Setup C{setup:02d} from {self.args.setups}: {row}")
-            if row and c.yes("Use it?", default=True):
-                info = dict(row)
-            else:
-                info = {"spur": c.ask("  spur id: "),
-                        "spur_angle_deg": c.number("spur angle", "deg", 0, 90, True),
-                        "stem_angle_deg": c.number("stem angle", "deg", 0, 90, True)}
+            info = dict(row) if row and c.yes("Use it?", default=True) else None
+            while True:
+                if info is None:
+                    info = {"spur_id": self._required("spur id"),
+                            "apple_id": self._required("apple id"),
+                            "primary_spur_angle_deg": c.number("primary-spur angle", "deg", 0, 90, True),
+                            "spur_stem_angle_deg": c.number("spur-stem angle", "deg", 0, 90, True)}
+                repeats = self.same_structure(setup, info)
+                if not repeats:
+                    break
+                c.say(f"!! Same structure as {', '.join(repeats)}: {describe_structure(info)}")
+                if c.yes("Use it anyway (a repeat of that structure)?", default=False):
+                    break
+                info = None  # enter it again
             info["notes"] = c.ask("  setup notes (optional): ")
             info["created"] = now_utc()
             write_json(path, info)
-        c.say(f"Setup C{setup:02d}: spur {info['spur']}, spur angle {info['spur_angle_deg']:g} deg, "
-              f"stem angle {info['stem_angle_deg']:g} deg")
+        c.say(f"Setup C{setup:02d}: {describe_structure(info)}")
         return info
+
+    def _required(self, label: str) -> str:
+        while True:
+            value = self.console.ask(f"  {label}: ")
+            if value:
+                return value
+            self.console.say("    required")
+
+    def same_structure(self, setup: int, info: dict) -> list[str]:
+        """Other setups of this session with the same spur, apple and both angles."""
+        key = structure_key(info)
+        out = []
+        for other in sorted(self.dir.glob("C*/setup.json")):
+            if other.parent.name == f"C{setup:02d}":
+                continue
+            if structure_key(read_json(other) or {}) == key:
+                out.append(other.parent.name)
+        return out
 
     def record_start_pose(self, setup: int, info: dict) -> None:
         self.hand_guide("hand-guide the OPEN gripper around the apple (not touching it)")
@@ -577,12 +603,28 @@ class EvalSession:
                     self.grip._stack.stop()
 
 
+STRUCTURE_FIELDS = ("spur_id", "apple_id", "primary_spur_angle_deg", "spur_stem_angle_deg")
+
+
+def structure_key(info: dict) -> tuple:
+    """What makes two setups the same structure (ids compared case- and space-insensitively)."""
+    norm = lambda v: str(v).strip().lower() if isinstance(v, str) else (float(v) if v is not None else None)
+    return tuple(norm(info.get(k)) for k in STRUCTURE_FIELDS)
+
+
+def describe_structure(info: dict) -> str:
+    angle = lambda k: f"{info[k]:g}" if isinstance(info.get(k), (int, float)) else "?"
+    return (f"spur {info.get('spur_id', info.get('spur', '?'))}, apple {info.get('apple_id', '?')}, "
+            f"primary-spur {angle('primary_spur_angle_deg')} deg, spur-stem {angle('spur_stem_angle_deg')} deg")
+
+
 def load_setups(path: str) -> list[dict]:
-    """CSV with columns spur, spur_angle_deg, stem_angle_deg; row n is setup Cn."""
+    """CSV with columns spur_id, apple_id, primary_spur_angle_deg, spur_stem_angle_deg; row n is setup Cn."""
     with Path(path).expanduser().open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
-    return [{"spur": r["spur"], "spur_angle_deg": float(r["spur_angle_deg"]),
-             "stem_angle_deg": float(r["stem_angle_deg"])} for r in rows]
+    return [{"spur_id": r["spur_id"].strip(), "apple_id": r["apple_id"].strip(),
+             "primary_spur_angle_deg": float(r["primary_spur_angle_deg"]),
+             "spur_stem_angle_deg": float(r["spur_stem_angle_deg"])} for r in rows]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -593,7 +635,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--session", default=stamp, help="session name; an existing one is resumed")
     p.add_argument("--root", default="~/policy_eval")
     p.add_argument("--setups-total", type=int, default=45, help="number of setups (C01..Cnn)")
-    p.add_argument("--setups", default=None, help="CSV: spur, spur_angle_deg, stem_angle_deg (row n = Cn)")
+    p.add_argument("--setups", default=None,
+                   help="CSV: spur_id, apple_id, primary_spur_angle_deg, spur_stem_angle_deg (row n = Cn)")
     p.add_argument("--reps", type=int, default=3)
     p.add_argument("--steps", type=int, default=None, help="step cap (default: the checkpoint's episode length)")
     p.add_argument("--drive-back-s", type=float, default=5.0, help="duration of the joint move back to q0")
