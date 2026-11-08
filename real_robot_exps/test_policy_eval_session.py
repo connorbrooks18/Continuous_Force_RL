@@ -124,6 +124,14 @@ class FakePolicy:
         return torch.zeros(13)
 
 
+class FakeScripted(FakePolicy):
+    def __init__(self):
+        super().__init__("straight")
+
+    def params(self):
+        return {"type": "straight_pull", "speed_mm_per_step": 1.05, "k_lin": 400.0, "k_ang": 40.0, "zeta": 0.9}
+
+
 # setup entry (spur id, apple id, primary-spur angle, spur-stem angle, notes), build, hand-guide,
 # then per trial: [drive back], place apple, held, run, outcome, note, open
 FIRST = ["S1", "A1", "45", "0", "", "", ""]
@@ -149,7 +157,7 @@ class EvalSessionTest(unittest.TestCase):
         args = build_parser().parse_args([
             "--sysid", str(self.tmp / "sysid"), "--wide", str(self.tmp / "wide"), "--session", "s",
             "--root", str(self.tmp / "runs"), "--setups-total", "1", "--reps", "1", "--steps", "3",
-            "--mock-gripper", "--no-video",
+            "--mock-gripper", "--no-video", "--policies", "sysid", "wide",
         ])
         for k, v in overrides.items():
             setattr(args, k, v)
@@ -213,9 +221,22 @@ class EvalSessionTest(unittest.TestCase):
         self.assertEqual(session.run(), 0)
         self.assertEqual(json.loads((self.tmp / "runs" / "s" / "C02" / "setup.json").read_text())["spur_id"], "S1")
 
-    def test_first_policy_alternates_between_setups(self):
-        self.assertEqual(policy_order(1), ("sysid", "wide"))
-        self.assertEqual(policy_order(2), ("wide", "sysid"))
+    def test_first_policy_rotates_between_setups(self):
+        self.assertEqual(policy_order(1), ("sysid", "wide", "straight"))
+        self.assertEqual(policy_order(2), ("wide", "straight", "sysid"))
+        self.assertEqual(policy_order(3), ("straight", "sysid", "wide"))
+        self.assertEqual(policy_order(4), policy_order(1))
+        self.assertEqual(policy_order(2, ("sysid", "wide")), ("wide", "sysid"))
+
+    def test_three_arms_run_blocked_with_the_scripted_baseline_recorded(self):
+        session, calls = self._session(FIRST + TRIAL_AT_Q0 + TRIAL + TRIAL, policies=["sysid", "wide", "straight"])
+        session.policies["straight"] = FakeScripted()
+        self.assertEqual(session.run(), 0)
+        m = self._manifest()
+        self.assertEqual([a["policy"] for a in m["attempts"]], ["sysid", "wide", "straight"])
+        self.assertEqual(m["attempts"][2]["checkpoint"], "scripted:straight")
+        self.assertEqual(m["scripted"]["straight"]["k_lin"], 400.0)
+        self.assertNotIn("straight", m["checkpoints"])
 
     def test_resume_picks_up_at_the_next_trial_and_drives_back_first(self):
         session, _ = self._session(FIRST + TRIAL_AT_Q0)  # EOF at the second trial's drive-back prompt
@@ -354,6 +375,35 @@ class DetachDetectorTest(unittest.TestCase):
 
     def test_hold_steps_delay_the_stop(self):
         self.assertEqual(self._run([1, 2, 3, 4, 5, 6, 7, 8] + [3] * 10, hold_steps=5), (10, 15))
+
+
+class StraightPullPolicyTest(unittest.TestCase):
+    def _bounds(self):
+        from real_robot_exps.rl_policy_env import HarvestActionBounds
+        return HarvestActionBounds(linear_delta_m=0.004, angular_delta_rad=0.01, k_lin_min=20.0, k_lin_max=500.0,
+                                   k_ang_min=1.0, k_ang_max=40.0, zeta_min=0.3, zeta_max=2.0,
+                                   max_target_pos_offset_m=0.15, max_target_rot_offset_rad=0.5,
+                                   max_advance_m=0.0, max_commanded_force_n=30.0)
+
+    def test_pulls_along_live_gravity_at_the_sim_baseline_gains(self):
+        from real_robot_exps.rl_policy_env import HarvestActionScaler
+        from real_robot_exps.scripted_policies import StraightPullPolicy
+        b = self._bounds()
+        policy = StraightPullPolicy(b, 250)
+        obs = np.zeros(40, dtype=np.float32)
+        obs[6:9] = [0.0, -0.6, -0.8]  # world-down seen in the tool frame
+        env = HarvestActionScaler(b).to_env(policy.act(obs))
+        np.testing.assert_allclose(env[0:3].numpy(), [0.0, -0.00063, -0.00084], atol=1e-7)
+        np.testing.assert_allclose(env[3:6].numpy(), 0.0, atol=1e-9)  # no rotation
+        np.testing.assert_allclose(env[6:13].numpy(), [400, 400, 400, 40, 40, 40, 0.9], rtol=1e-4)
+        np.testing.assert_allclose(policy.act(obs)[6:13].numpy(), [0.861] * 3 + [1.0] * 3 + [-0.294], atol=1e-3)
+        obs[6:9] = [0.8, 0.0, -0.6]  # the tool rotated: the pull follows world-down
+        np.testing.assert_allclose(HarvestActionScaler(b).to_env(policy.act(obs))[0:3].numpy(), [0.00084, 0, -0.00063], atol=1e-7)
+
+    def test_speed_beyond_the_delta_cap_is_refused(self):
+        from real_robot_exps.scripted_policies import StraightPullPolicy
+        with self.assertRaises(ValueError):
+            StraightPullPolicy(self._bounds(), 250, speed_mm_per_step=5.0)
 
 
 class SummaryTest(unittest.TestCase):

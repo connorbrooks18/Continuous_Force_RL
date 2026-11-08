@@ -1,8 +1,9 @@
 """Real-world policy comparison (paper Sec. VIII-D): Sys-ID DR vs Wide DR on the lab proxy.
 
+Arms: Sys-ID DR, Wide DR and a scripted straight pull along gravity (--policies picks a subset).
 Every fruiting-system setup (C01..C45: spur id, apple id, primary-spur angle, spur-stem angle;
 a repeat of an earlier setup's structure is flagged) gets ``--reps`` trials per
-policy, blocked (A A A, then B B B), with the first policy alternating from one setup to the next.
+policy, blocked (A A A, B B B, C C C), with the first policy rotating from one setup to the next.
 
 Per setup
   1. enter the setup (or confirm the --setups row) and build it on the proxy
@@ -43,6 +44,7 @@ import numpy as np
 
 from real_robot_exps.field_session import Console, Proc, git_state, now_utc, read_json, write_json
 from real_robot_exps.pro_robot_interface import KHZ_LOG_COLUMNS
+from real_robot_exps.scripted_policies import StraightPullPolicy
 from real_robot_exps.rl_policy_env import (
     HarvestPolicy,
     KeypressStop,
@@ -60,7 +62,8 @@ from real_robot_exps.rl_policy_session import (
     build_env,
 )
 
-POLICY_NAMES = ("sysid", "wide")
+CHECKPOINT_POLICIES = ("sysid", "wide")
+POLICY_NAMES = CHECKPOINT_POLICIES + ("straight",)  # straight: scripted pull along gravity (scripted_policies)
 OUTCOMES = {
     "d": "detached",
     "n": "not_detached",
@@ -84,9 +87,11 @@ def checkpoint_hash(path: Path) -> str:
     return h.hexdigest()
 
 
-def policy_order(setup_index: int) -> tuple[str, str]:
-    """Blocked order; the first policy alternates (C01 sysid first, C02 wide first, ...)."""
-    return POLICY_NAMES if setup_index % 2 == 1 else POLICY_NAMES[::-1]
+def policy_order(setup_index: int, names: tuple[str, ...] = POLICY_NAMES) -> tuple[str, ...]:
+    """Blocked order, rotated by setup so every policy goes first equally often
+    (3 policies: C01 sysid-wide-straight, C02 wide-straight-sysid, C03 straight-sysid-wide, ...)."""
+    k = (setup_index - 1) % len(names)
+    return tuple(names[k:]) + tuple(names[:k])
 
 
 def quat_angle_deg(q1: np.ndarray, q2: np.ndarray) -> float:
@@ -174,22 +179,30 @@ class EvalSession:
         checkpoints = {
             name: {"path": str(Path(getattr(self.args, name)).expanduser().resolve()),
                    "sha256": checkpoint_hash(Path(getattr(self.args, name)).expanduser())}
-            for name in POLICY_NAMES
+            for name in CHECKPOINT_POLICIES if name in self.policies
         }
+        scripted = {name: p.params() for name, p in self.policies.items() if hasattr(p, "params")}
         existing = read_json(self.manifest_path)
         if existing is not None:
             for name, ck in checkpoints.items():
-                if existing["checkpoints"][name]["sha256"] != ck["sha256"]:
+                if name in existing["checkpoints"] and existing["checkpoints"][name]["sha256"] != ck["sha256"]:
                     raise RuntimeError(
                         f"session {self.args.session} was run with a different {name} checkpoint "
                         f"({existing['checkpoints'][name]['path']}); use a new --session"
                     )
+            for name, params in scripted.items():
+                if existing.get("scripted", {}).get(name, params) != params:
+                    raise RuntimeError(f"session {self.args.session} ran {name} with {existing['scripted'][name]}, "
+                                       f"not {params}; use a new --session")
+            existing["checkpoints"] = existing["checkpoints"] | checkpoints
+            existing["scripted"] = existing.get("scripted", {}) | scripted
             self.manifest = existing
             self.console.say(f"Resuming session {self.dir} ({len(self.done())} trials done)")
             return
         self.manifest = {
             "created": now_utc(),
             "checkpoints": checkpoints,
+            "scripted": scripted,
             "action_bounds": {name: dataclasses.asdict(p.action_bounds) if dataclasses.is_dataclass(p.action_bounds)
                               else str(p.action_bounds) for name, p in self.policies.items()},
             "git": git_state(REPO_ROOT),
@@ -212,7 +225,10 @@ class EvalSession:
 
     def pending(self, setup: int) -> list[tuple[str, int]]:
         done = self.done()
-        return [(p, r) for p in policy_order(setup) for r in range(1, self.args.reps + 1) if (setup, p, r) not in done]
+        return [(p, r) for p in self.order(setup) for r in range(1, self.args.reps + 1) if (setup, p, r) not in done]
+
+    def order(self, setup: int) -> tuple[str, ...]:
+        return policy_order(setup, tuple(n for n in POLICY_NAMES if n in self.args.policies))
 
     def setup_dir(self, setup: int) -> Path:
         return self.dir / f"C{setup:02d}"
@@ -424,7 +440,8 @@ class EvalSession:
         c.banner(f"C{setup:02d}  {name}  rep {rep}/{self.args.reps}" + (f"  (attempt {attempt})" if attempt > 1 else ""))
         log = new_rollout_log()
         record: dict[str, Any] = {"setup": setup, "policy": name, "rep": rep, "attempt": attempt,
-                                  "checkpoint": self.manifest["checkpoints"][name]["path"], "setup_info": info,
+                                  "checkpoint": self.manifest["checkpoints"].get(name, {}).get("path", f"scripted:{name}"),
+                                  "setup_info": info,
                                   "t_start": now_utc(), "outcome": "aborted", "note": ""}
         rows: list[tuple[str, dict]] = []
         try:
@@ -566,7 +583,7 @@ class EvalSession:
         if not todo:
             return
         c.banner(f"setup C{setup:02d} of {self.args.setups_total}: {len(todo)} trials to go "
-                 f"(order {' then '.join(policy_order(setup))})")
+                 f"(order {' then '.join(self.order(setup))})")
         info = self.setup_info(setup)
         at_q0 = False
         if "q0" not in info:
@@ -652,6 +669,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--drive-back-s", type=float, default=5.0, help="duration of the joint move back to q0")
     p.add_argument("--state-rate-hz", type=float, default=60.0, help="hold/release state sampling rate")
     p.add_argument("--no-video", action="store_true")
+    p.add_argument("--policies", nargs="+", choices=POLICY_NAMES, default=list(POLICY_NAMES),
+                   help="arms to run (default all three: sysid, wide, straight)")
+    p.add_argument("--straight-speed-mm", type=float, default=1.05, help="straight pull: target speed, mm per 60 Hz step (sim baseline)")
+    p.add_argument("--straight-k-lin", type=float, default=400.0, help="straight pull: translational stiffness (sim baseline)")
+    p.add_argument("--straight-k-ang", type=float, default=40.0, help="straight pull: rotational stiffness (sim baseline)")
+    p.add_argument("--straight-zeta", type=float, default=0.9, help="straight pull: damping ratio (sim baseline)")
     p.add_argument("--no-auto-stop", action="store_true", help="only a keypress ends a run (no detach detection)")
     p.add_argument("--detach-arm-n", type=float, default=5.0, help="auto-stop: |F| must have reached this first")
     p.add_argument("--detach-drop", type=float, default=0.45, help="auto-stop: fractional |F| drop that means detached")
@@ -664,13 +687,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     policies = {}
-    for name in POLICY_NAMES:
+    for name in CHECKPOINT_POLICIES:  # loaded even when not run: sysid's contract is the baseline's too
         try:
             policies[name] = HarvestPolicy(getattr(args, name))
         except RuntimeError as exc:  # rl_policy_env.load_actor_checkpoint's contract checks
             print(f"Refusing {name} checkpoint: {exc}")
             return 2
-    session = EvalSession(args, policies=policies, env=build_env(args, policies[POLICY_NAMES[0]]))
+    sysid = policies["sysid"]
+    policies["straight"] = StraightPullPolicy(
+        sysid.action_bounds, sysid.max_episode_steps, speed_mm_per_step=args.straight_speed_mm,
+        k_lin=args.straight_k_lin, k_ang=args.straight_k_ang, zeta=args.straight_zeta)
+    policies = {name: p for name, p in policies.items() if name in args.policies}
+    session = EvalSession(args, policies=policies, env=build_env(args, sysid))
     try:
         return session.run()
     except (KeyboardInterrupt, EOFError):
