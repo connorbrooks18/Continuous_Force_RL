@@ -231,11 +231,40 @@ class EvalSessionTest(unittest.TestCase):
         self.assertTrue((self.tmp / "runs" / "s" / "C01" / "wide_r1_a2.npz").exists())
 
     def test_aborted_outcome_redoes_the_trial_and_keeps_the_attempt(self):
-        aborted = ["", "y", "", "x", "", ""]
+        aborted = ["", "y", "", "x", "", "", ""]  # ..., outcome x, note, open, then Enter = retry
         session, _ = self._session(FIRST + aborted + TRIAL + TRIAL, setups_total=1)
         self.assertEqual(session.run(), 0)
         outcomes = [(a["policy"], a["attempt"], a["outcome"]) for a in self._manifest()["attempts"]]
         self.assertEqual(outcomes, [("sysid", 1, "aborted"), ("sysid", 2, "detached"), ("wide", 1, "detached")])
+
+    def test_skipping_an_aborted_trial_leaves_it_pending(self):
+        aborted = ["", "y", "", "x", "", "", "s"]
+        session, calls = self._session(FIRST + aborted + TRIAL)
+        self.assertEqual(session.run(), 0)
+        attempts = [(a["policy"], a["outcome"]) for a in self._manifest()["attempts"]]
+        self.assertEqual(attempts, [("sysid", "aborted"), ("wide", "detached")])
+        self.assertEqual(session.pending(1), [("sysid", 1)])
+
+    def test_ctrl_c_during_a_trial_aborts_only_that_trial(self):
+        session, _ = self._session(FIRST + ["", "y", "", ""] + TRIAL + TRIAL)  # interrupted run, Enter = retry
+        session.env.step_error = KeyboardInterrupt()
+
+        real_step = session.env.step
+
+        def step_once(action):
+            try:
+                return real_step(action)
+            finally:
+                session.env.step_error = None
+        session.env.step = step_once
+        self.assertEqual(session.run(), 0)
+        outcomes = [(a["policy"], a["attempt"], a["outcome"]) for a in self._manifest()["attempts"]]
+        self.assertEqual(outcomes, [("sysid", 1, "aborted"), ("sysid", 2, "detached"), ("wide", 1, "detached")])
+
+    def test_quit_after_an_abort_ends_the_session(self):
+        session, _ = self._session(FIRST + ["", "y", "", "x", "", "", "q"])
+        with self.assertRaises(KeyboardInterrupt):
+            session.run()
 
     def test_reflex_mid_run_still_asks_for_the_outcome_and_saves(self):
         session, calls = self._session(FIRST + TRIAL_AT_Q0 + TRIAL)
@@ -247,7 +276,7 @@ class EvalSessionTest(unittest.TestCase):
         self.assertEqual(first["n_steps"], 0)
 
     def test_ood_start_pose_skipped_is_an_aborted_attempt(self):
-        skipped = ["", "y", "", "", ""]  # place, held, run, OOD -> default skip, open
+        skipped = ["", "y", "", "", "", ""]  # place, held, run, OOD -> default skip, open, retry
         session, _ = self._session(FIRST + skipped + TRIAL + TRIAL, ood=[[("d_pos.x", 1.0, 9.0)]])
         self.assertEqual(session.run(), 0)
         first = self._manifest()["attempts"][0]

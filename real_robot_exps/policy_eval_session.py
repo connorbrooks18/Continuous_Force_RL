@@ -577,11 +577,21 @@ class EvalSession:
             c.say("Start pose already recorded for this setup; the robot drives back to it.")
         for name, rep in todo:
             while True:
-                record = self.run_trial(setup, info, name, rep, at_q0)
+                try:
+                    record = self.run_trial(setup, info, name, rep, at_q0)
+                except KeyboardInterrupt:  # Ctrl+C ends only this trial; run_trial saved it as aborted
+                    c.say("\nTrial interrupted (saved as an aborted attempt).")
+                    record = {"outcome": "aborted"}
                 at_q0 = False
                 if record["outcome"] != "aborted":
                     break
-                c.say("Attempt recorded as aborted; redoing this trial.")
+                choice = c.choose("Attempt aborted.", {"r": "retry this trial now", "s": "skip it for now (it stays pending)",
+                                                       "q": "quit the session"}, default="r")
+                if choice == "q":
+                    raise KeyboardInterrupt  # main() ends the session and says how to resume
+                if choice == "s":
+                    c.say(f"Skipped {name} rep {rep}; it is still pending and comes back on resume.")
+                    break
 
     def run(self) -> int:
         self.dir.mkdir(parents=True, exist_ok=True)
