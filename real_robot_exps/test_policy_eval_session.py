@@ -33,11 +33,11 @@ class ScriptedConsole(Console):
         return self.answers.pop(0)
 
 
-def _snap(q=0.1):
+def _snap(q=0.1, fz=None):
     z = torch.zeros
+    ft = torch.tensor([3.0, 4.0, 0.0, 0.0, 0.0, 0.5]) if fz is None else torch.tensor([0.0, 0.0, fz, 0.0, 0.0, 0.1])
     return StateSnapshot(torch.tensor([0.4, 0.0, 0.3]), torch.tensor([1.0, 0.0, 0.0, 0.0]), z(3), z(3),
-                         torch.tensor([3.0, 4.0, 0.0, 0.0, 0.0, 0.5]), torch.full((7,), q), z(7), z(7), z(7), z(7),
-                         z(7), z(6, 7), z(7, 7))
+                         ft, torch.full((7,), q), z(7), z(7), z(7), z(7), z(7), z(6, 7), z(7, 7))
 
 
 class FakeRobot:
@@ -72,6 +72,8 @@ class FakeEnv:
         self.start_pose = None
         self.step_error = None
         self.policy = None
+        self.force_profile = None  # per-step |Fz|; default: a constant 5 N
+        self._t = 0
 
     def connect(self):
         return self.robot
@@ -85,6 +87,7 @@ class FakeEnv:
         self.calls.append(("policy", policy.name))
 
     def reset(self):
+        self._t = 0
         self.calls.append("reset")
         self.start_pose = torch.tensor([0.401, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0])
         return np.zeros(40, dtype=np.float32), {}
@@ -93,9 +96,13 @@ class FakeEnv:
         self.calls.append("step")
         if self.step_error is not None:
             raise self.step_error
+        fz = None
+        if self.force_profile is not None:
+            fz = self.force_profile[min(self._t, len(self.force_profile) - 1)]
+        self._t += 1
         return np.zeros(40, dtype=np.float32), 0.0, False, False, {
             "vic_action": np.zeros(19), "env_action": np.zeros(13), "tcp_advance_m": 0.0,
-            "state": snapshot_record(_snap())}
+            "state": snapshot_record(_snap(fz=fz))}
 
     def close(self):
         self.calls.append("env_close")
@@ -244,6 +251,63 @@ class EvalSessionTest(unittest.TestCase):
         session, _ = self._session([])
         with self.assertRaisesRegex(RuntimeError, "different wide checkpoint"):
             session.run()
+
+    def test_detachment_stops_the_run_and_bounds_the_peak(self):
+        # load up to 8 N, release to 3 N, then the apple swings to 12 N: the swing must not count
+        profile = [0.5 * i for i in range(1, 17)] + [3.0, 3.0, 3.0, 12.0, 12.0, 3.0] + [3.0] * 30
+        outcome_default = ["", "y", "", "", "", ""]  # Enter at the outcome prompt takes the default
+        session, calls = self._session(FIRST + outcome_default + TRIAL, steps=40)
+        session.env.force_profile = profile
+        session.env.robot.last_khz_log = np.array([[0.0, 0, 0, -20.0] + [0.0] * 25])  # outside the policy phase
+        self.assertEqual(session.run(), 0)
+        first = self._manifest()["attempts"][0]
+        self.assertEqual((first["end_reason"], first["outcome"]), ("auto_detach", "detached"))
+        self.assertLess(first["n_steps"], 25)
+        self.assertEqual(first["detach_step"], 18)  # release at 16 + smoothing
+        self.assertAlmostEqual(first["peak_force_n"], 8.0, places=5)
+
+    def test_no_auto_stop_runs_on_but_still_records_the_detach_step(self):
+        profile = [0.5 * i for i in range(1, 17)] + [3.0] * 30
+        session, _ = self._session(FIRST + TRIAL_AT_Q0 + TRIAL, steps=40, no_auto_stop=True)
+        session.env.force_profile = profile
+        self.assertEqual(session.run(), 0)
+        first = self._manifest()["attempts"][0]
+        self.assertEqual((first["end_reason"], first["n_steps"], first["detach_step"]), ("step_cap", 40, 18))
+
+    def test_raw_ft_is_saved_with_the_obs_sign_and_its_peak_recorded(self):
+        session, _ = self._session(FIRST + TRIAL_AT_Q0 + TRIAL)
+        t0 = time.monotonic()
+        session.env.robot.last_khz_log = np.array([[t0 + 0.01 * i, 0, 0, -float(i)] + [0.0] * 25 for i in range(1000)])
+        self.assertEqual(session.run(), 0)
+        data = np.load(self.tmp / "runs" / "s" / "C01" / "sysid_r1.npz")
+        self.assertEqual(data["raw_ft"].shape, (1000, 6))
+        self.assertGreaterEqual(data["raw_ft"][5, 2], 0.0)  # K_F_ext_hat_K negated
+        self.assertIsNotNone(self._manifest()["attempts"][0]["peak_force_raw_n"])
+        self.assertEqual(data["khz_log"].shape, (1000, 29))
+        self.assertEqual(list(data["khz_columns"][:2]), ["t_mono", "ft_raw_fx"])
+
+
+class DetachDetectorTest(unittest.TestCase):
+    def _run(self, forces, **kw):
+        from real_robot_exps.policy_eval_session import DetachDetector
+        log = {"force_torque": []}
+        det = DetachDetector(log, **kw)
+        for i, f in enumerate(forces):
+            log["force_torque"].append(np.array([0.0, 0.0, f, 0, 0, 0]))
+            if det():
+                return det.fired_at, i
+        return None
+
+    def test_fires_on_a_sudden_drop_after_loading(self):
+        self.assertEqual(self._run([1, 2, 3, 4, 5, 6, 7, 8, 3, 3, 3, 3]), (10, 10))  # release at 8 + smoothing
+
+    def test_ignores_jitter_slow_unloading_and_light_loads(self):
+        self.assertIsNone(self._run([6, 9, 6, 9, 6, 9, 6, 9, 6, 9]))  # ±3 N per-step jitter
+        self.assertIsNone(self._run([8, 7.5, 7, 6.5, 6, 5.5, 5, 4.5, 4, 3.5]))  # gradual
+        self.assertIsNone(self._run([1, 2, 3, 4, 1, 1, 1]))  # never reached 5 N
+
+    def test_hold_steps_delay_the_stop(self):
+        self.assertEqual(self._run([1, 2, 3, 4, 5, 6, 7, 8] + [3] * 10, hold_steps=5), (10, 15))
 
 
 class SummaryTest(unittest.TestCase):

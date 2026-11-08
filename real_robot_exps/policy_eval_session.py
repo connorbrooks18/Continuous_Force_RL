@@ -40,6 +40,7 @@ from typing import Any
 import numpy as np
 
 from real_robot_exps.field_session import Console, Proc, git_state, now_utc, read_json, write_json
+from real_robot_exps.pro_robot_interface import KHZ_LOG_COLUMNS
 from real_robot_exps.rl_policy_env import (
     HarvestPolicy,
     KeypressStop,
@@ -68,7 +69,7 @@ OUTCOMES = {
 }
 CSV_FIELDS = (
     "setup", "policy", "rep", "attempt", "outcome", "note", "end_reason", "n_steps", "duration_s",
-    "peak_force_n", "peak_torque_nm", "start_err_mm", "start_err_deg", "t_start", "npz",
+    "detach_step", "peak_force_n", "peak_force_raw_n", "peak_torque_nm", "start_err_mm", "start_err_deg", "t_start", "npz",
 )
 
 
@@ -89,6 +90,37 @@ def policy_order(setup_index: int) -> tuple[str, str]:
 def quat_angle_deg(q1: np.ndarray, q2: np.ndarray) -> float:
     dot = abs(float(np.dot(q1 / np.linalg.norm(q1), q2 / np.linalg.norm(q2))))
     return float(np.degrees(2.0 * np.arccos(min(1.0, dot))))
+
+
+class DetachDetector:
+    """Auto-stop on detachment, called as ``should_stop()`` before every policy step.
+
+    Detachment shows on the wrist F/T as a sudden drop (the force then settles at the apple's
+    weight plus swing, several N, not zero): the ``smooth``-step mean of |F| falls to at most
+    ``1 - drop`` of its maximum over the previous ``window`` steps, that maximum being at least
+    ``arm_n``. Tuned on the first 7 lab runs (trial01, test02): it fired 3-7 steps after the
+    release in all of them and never before. ``hold_steps`` more policy steps run after it fires
+    (training freezes 20 steps after its detach criterion; 0 stops at once)."""
+
+    def __init__(self, log: dict, *, arm_n: float = 5.0, drop: float = 0.45, window: int = 6,
+                 smooth: int = 3, hold_steps: int = 0):
+        self.log = log
+        self.arm_n, self.drop, self.window, self.smooth, self.hold_steps = arm_n, drop, window, smooth, hold_steps
+        self.means: list[float] = []
+        self.fired_at: int | None = None
+
+    def __call__(self) -> bool:
+        ft = self.log.get("force_torque", [])
+        while len(self.means) < len(ft):  # one smoothed value per logged step
+            t = len(self.means)
+            recent = [float(np.linalg.norm(f[:3])) for f in ft[max(0, t - self.smooth + 1): t + 1]]
+            self.means.append(sum(recent) / len(recent))
+            if self.fired_at is None and t >= 1:
+                ref = max(self.means[max(0, t - self.window): t])
+                if ref >= self.arm_n and self.means[t] <= (1.0 - self.drop) * ref:
+                    self.fired_at = t
+                    self.log["detach_step"] = t
+        return self.fired_at is not None and len(self.means) - 1 >= self.fired_at + self.hold_steps
 
 
 class StateSampler:
@@ -319,7 +351,20 @@ class EvalSession:
         allow_ood = self.args.allow_ood
         while True:
             obs, _ = self.env.reset()
-            with KeypressStop() as stop:
+            detach = DetachDetector(log, arm_n=self.args.detach_arm_n, drop=self.args.detach_drop,
+                                    hold_steps=self.args.detach_hold_steps)
+            auto_stopped = False
+            with KeypressStop() as key:
+                def stop() -> bool:
+                    nonlocal auto_stopped
+                    if key():
+                        return True
+                    # always detect (detach_step bounds the peak force); stop only with auto-stop on
+                    if detach() and not self.args.no_auto_stop:
+                        auto_stopped = True
+                        return True
+                    return False
+
                 try:
                     ran = run_rollout(self.policies[name], self.env, obs, self.args.steps or self.env.max_episode_steps,
                                       log, allow_ood=allow_ood, say=self.say_step, should_stop=stop)
@@ -329,6 +374,9 @@ class EvalSession:
                     c.say(f"!! Policy run ended by a reflex: {exc}")
                     log["end_reason"] = f"reflex: {exc}"
                     return False
+            if auto_stopped:
+                log["end_reason"] = "auto_detach"  # run_rollout calls every should_stop stop "operator"
+                c.say(f"Detachment detected at step {detach.fired_at}: run stopped")
             if ran:
                 return True
             choice = c.choose("Start pose refused as out of distribution.",
@@ -366,7 +414,8 @@ class EvalSession:
             if log.get("end_reason") == "ood_refused":
                 record["outcome"] = "aborted"
             else:
-                key = c.choose("Outcome?", {k: v.replace("_", " ") for k, v in OUTCOMES.items()}, default=None)
+                key = c.choose("Outcome?", {k: v.replace("_", " ") for k, v in OUTCOMES.items()},
+                               default="d" if log.get("end_reason") == "auto_detach" else None)
                 record["outcome"] = OUTCOMES[key]
                 record["note"] = c.ask("Note (optional): ") if key != "o" else self._required_note()
             if record["outcome"] == "detached":
@@ -387,6 +436,11 @@ class EvalSession:
                 self._sampler = None
             end_control_safely(self.robot, say=c.say)
             record["timing"] = getattr(self.robot, "last_timing", None)
+            khz = getattr(self.robot, "last_khz_log", None)
+            if khz is not None and len(khz):
+                log["khz"] = khz
+                log["raw_ft_t"] = khz[:, 0]
+                log["raw_ft"] = -khz[:, 1:7]  # obs sign (plant-on-robot), like state_force_torque
             self.say_timing(record["timing"])
             self.stop_video()
             self.save_trial(stem, record, log, rows)
@@ -416,8 +470,19 @@ class EvalSession:
         record["n_steps"] = n
         record["duration_s"] = float(log["t"][-1]) if n else 0.0
         ft = np.asarray(log.get("force_torque", np.zeros((0, 6))))
-        record["peak_force_n"] = float(np.linalg.norm(ft[:, :3], axis=1).max()) if len(ft) else None
-        record["peak_torque_nm"] = float(np.linalg.norm(ft[:, 3:6], axis=1).max()) if len(ft) else None
+        # Peaks up to detachment when it was detected: the apple swinging in the fingers afterwards can
+        # load the wrist more than the pull did.
+        detach = log.get("detach_step")
+        record["detach_step"] = detach
+        upto = ft[: detach + 1] if detach is not None else ft
+        record["peak_force_n"] = float(np.linalg.norm(upto[:, :3], axis=1).max()) if len(upto) else None
+        record["peak_torque_nm"] = float(np.linalg.norm(upto[:, 3:6], axis=1).max()) if len(upto) else None
+        raw_t, raw = log.get("raw_ft_t"), log.get("raw_ft")
+        t_mono = log.get("t_mono", [])
+        if raw is not None and len(t_mono):
+            t_end = t_mono[detach] if detach is not None else t_mono[-1]
+            sel = (raw_t >= t_mono[0] - 1.0 / 60.0) & (raw_t <= t_end)  # the policy phase (first step's period too)
+            record["peak_force_raw_n"] = float(np.linalg.norm(raw[sel, :3], axis=1).max()) if sel.any() else None
         start, q = record.get("start_pose"), record["setup_info"]
         if start is not None and "start_tcp_pos" in q:
             record["start_err_mm"] = 1000 * float(np.linalg.norm(np.subtract(start[:3], q["start_tcp_pos"])))
@@ -427,6 +492,11 @@ class EvalSession:
         arrays: dict[str, Any] = {k: np.asarray(log[k]) for k in
                                   ("obs", "action", "env_action", "vic_action", "tcp_advance_m", "t") if log.get(k)}
         phases = ["policy"] * n + [p for p, _ in rows]
+        if raw is not None:
+            arrays["raw_ft_t"], arrays["raw_ft"] = np.asarray(raw_t), np.asarray(raw, dtype=np.float32)
+        if log.get("khz") is not None:
+            arrays["khz_log"] = np.asarray(log["khz"], dtype=np.float64)
+            arrays["khz_columns"] = np.asarray(KHZ_LOG_COLUMNS)
         if phases:
             arrays["state_phase"] = np.asarray(phases)
             for k in state_keys:
@@ -516,6 +586,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--drive-back-s", type=float, default=5.0, help="duration of the joint move back to q0")
     p.add_argument("--state-rate-hz", type=float, default=60.0, help="hold/release state sampling rate")
     p.add_argument("--no-video", action="store_true")
+    p.add_argument("--no-auto-stop", action="store_true", help="only a keypress ends a run (no detach detection)")
+    p.add_argument("--detach-arm-n", type=float, default=5.0, help="auto-stop: |F| must have reached this first")
+    p.add_argument("--detach-drop", type=float, default=0.45, help="auto-stop: fractional |F| drop that means detached")
+    p.add_argument("--detach-hold-steps", type=int, default=0, help="auto-stop: policy steps to run after detection")
     p.add_argument("--verbose", action="store_true", help="print every policy step")
     add_run_args(p)
     return p

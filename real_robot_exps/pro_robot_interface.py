@@ -86,6 +86,17 @@ _SHM_WRENCH = (7, 13)            # task_wrench [6] (compute process writes)
 _SHM_COMPUTE_SEQ = 13            # compute-iteration counter (timing diagnostics)
 _SHM_TORQUE_WRENCH_SIZE = 14     # total torque_shm size
 
+# Columns of the 1 kHz torque-session log (FrankaInterface.last_khz_log)
+KHZ_LOG_COLUMNS = (
+    ["t_mono"]
+    + [f"ft_raw_{a}" for a in ("fx", "fy", "fz", "tx", "ty", "tz")]  # K_F_ext_hat_K - bias, unfiltered
+    + [f"tau_cmd_{j}" for j in range(7)]  # torques sent (after the rate limit)
+    + [f"tau_J_{j}" for j in range(7)]  # measured joint torques
+    + [f"dq_{j}" for j in range(7)]
+    + ["compute_seq"]  # compute-process iteration whose torques this cycle used
+)
+_KHZ_LOG_ROWS = 120_000  # 2 min at 1 kHz
+
 
 # ============================================================================
 # Build StateSnapshot from shared memory
@@ -395,11 +406,17 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
                 n_stale = 0  # cycles whose torques were not recomputed since the last one
                 seq_prev = -1.0
                 sr_min = 1.0
+                # 1 kHz log, one row per cycle (see KHZ_LOG_COLUMNS): raw F/T (bias-subtracted, BEFORE
+                # the EMA, K_F_ext_hat_K sign -- the peak at detachment is shorter than the EMA's
+                # ~20 ms), the torques sent, measured tau_J, dq and the compute counter. A ring
+                # buffer of the last 2 min, written in place (one row assignment per cycle).
+                khz_log = np.zeros((_KHZ_LOG_ROWS, len(KHZ_LOG_COLUMNS)))
+                khz_n = 0
 
                 try:
                     while not stop_torque.is_set() and not comm_stop.is_set():
                         state, _ = ctrl.readOnce()
-                        t_now = time.perf_counter()
+                        t_now = time.monotonic()  # same clock as the main process's logs
                         if t_prev is not None:
                             dt = t_now - t_prev
                             n_cycles += 1
@@ -449,6 +466,8 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
                             print("no ft_bias!!!")
                         for i in range(6):
                             ft_ema[i] = alpha * ft[i] + one_minus_alpha * ft_ema[i]
+                        khz_log[khz_n % _KHZ_LOG_ROWS] = (t_now, *ft, *cmd_torques, *state.tau_J, *state.dq, seq)
+                        khz_n += 1
 
                         # Pack state into shared memory
                         _pack_state(state, ft_ema, jac_flat, mass_flat, gravity)
@@ -481,7 +500,8 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
                     "stale_torque_cycles": n_stale,
                     "compute_iterations": int(torque_shm[_SHM_COMPUTE_SEQ]),
                     "min_success_rate": sr_min,
-                }))
+                }, np.roll(khz_log, -khz_n, axis=0)[-min(khz_n, _KHZ_LOG_ROWS):] if khz_n > _KHZ_LOG_ROWS
+                   else khz_log[:khz_n]))
 
             elif cmd[0] == "start_joint_velocity":
                 try:
@@ -1004,6 +1024,7 @@ class FrankaInterface:
         self._next_policy_deadline = None
         self._last_trajectory = None
         self.last_timing = None  # stats of the last torque session (see end_control)
+        self.last_khz_log = None
         self._torque_mode_active = False
 
         # Start compute process (spawn — fresh interpreter, no fork overhead)
@@ -1191,6 +1212,8 @@ class FrankaInterface:
 
         self._last_trajectory = resp[1] if len(resp) > 1 else None
         self.last_timing = resp[2] if len(resp) > 2 else None  # torque-loop timing stats
+        # [N, len(KHZ_LOG_COLUMNS)] 1 kHz log of the last torque session (see the comm loop)
+        self.last_khz_log = np.asarray(resp[3], dtype=np.float64) if len(resp) > 3 else None
 
         self._last_send_time = None
         self._next_policy_deadline = None
