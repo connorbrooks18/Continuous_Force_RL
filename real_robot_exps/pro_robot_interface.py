@@ -83,7 +83,8 @@ _SHM_STATE_SIZE = 155
 
 _SHM_TORQUE_SIZE = 7
 _SHM_WRENCH = (7, 13)            # task_wrench [6] (compute process writes)
-_SHM_TORQUE_WRENCH_SIZE = 13     # total torque_shm size
+_SHM_COMPUTE_SEQ = 13            # compute-iteration counter (timing diagnostics)
+_SHM_TORQUE_WRENCH_SIZE = 14     # total torque_shm size
 
 
 # ============================================================================
@@ -384,10 +385,37 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
                 alpha = ft_ema_alpha
                 one_minus_alpha = 1.0 - alpha
                 cmd_torques = [0.0] * 7  # ramped torques actually sent to robot
+                # Timing diagnostics (cheap: a clock read and a few compares per cycle).
+                # Returned with "torque_stopped"; see FrankaInterface.last_timing.
+                t_prev = None
+                n_cycles = 0
+                dt_sum = 0.0
+                dt_max = 0.0
+                n_late = 0  # cycles > 1.5 ms apart
+                n_stale = 0  # cycles whose torques were not recomputed since the last one
+                seq_prev = -1.0
+                sr_min = 1.0
 
                 try:
                     while not stop_torque.is_set() and not comm_stop.is_set():
                         state, _ = ctrl.readOnce()
+                        t_now = time.perf_counter()
+                        if t_prev is not None:
+                            dt = t_now - t_prev
+                            n_cycles += 1
+                            dt_sum += dt
+                            if dt > dt_max:
+                                dt_max = dt
+                            if dt > 0.0015:
+                                n_late += 1
+                        t_prev = t_now
+                        sr = state.control_command_success_rate
+                        if sr < sr_min:
+                            sr_min = sr
+                        seq = torque_shm[_SHM_COMPUTE_SEQ]
+                        if seq == seq_prev:
+                            n_stale += 1
+                        seq_prev = seq
 
                         # Read target torques from shared memory (compute process writes these)
                         target_t = list(torque_shm[0:_SHM_TORQUE_SIZE])
@@ -445,7 +473,15 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
                 time.sleep(0.5)
                 state_ready.clear()
 
-                response_queue.put(("torque_stopped", None))
+                response_queue.put(("torque_stopped", None, {
+                    "cycles": n_cycles,
+                    "mean_dt_ms": 1000.0 * dt_sum / n_cycles if n_cycles else None,
+                    "max_dt_ms": 1000.0 * dt_max,
+                    "late_cycles": n_late,
+                    "stale_torque_cycles": n_stale,
+                    "compute_iterations": int(torque_shm[_SHM_COMPUTE_SEQ]),
+                    "min_success_rate": sr_min,
+                }))
 
             elif cmd[0] == "start_joint_velocity":
                 try:
@@ -915,6 +951,7 @@ def _compute_process_fn(state_shm, torque_shm, targets_queue,
             # Write torques and task wrench to shared memory (comm process reads these)
             torque_shm[0:_SHM_TORQUE_SIZE] = torques.detach().cpu().tolist()
             torque_shm[_SHM_WRENCH[0]:_SHM_WRENCH[1]] = task_wrench.detach().cpu().tolist()
+            torque_shm[_SHM_COMPUTE_SEQ] = torque_shm[_SHM_COMPUTE_SEQ] + 1.0
 
     except Exception as e:
         sys.stdout.write(f"[COMPUTE PROCESS ERROR] {e}\r\n")
@@ -966,6 +1003,7 @@ class FrankaInterface:
         self._last_send_time = None
         self._next_policy_deadline = None
         self._last_trajectory = None
+        self.last_timing = None  # stats of the last torque session (see end_control)
         self._torque_mode_active = False
 
         # Start compute process (spawn — fresh interpreter, no fork overhead)
@@ -1152,6 +1190,7 @@ class FrankaInterface:
             raise RuntimeError(f"End control failed: {resp}")
 
         self._last_trajectory = resp[1] if len(resp) > 1 else None
+        self.last_timing = resp[2] if len(resp) > 2 else None  # torque-loop timing stats
 
         self._last_send_time = None
         self._next_policy_deadline = None

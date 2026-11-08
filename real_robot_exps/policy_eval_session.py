@@ -386,9 +386,21 @@ class EvalSession:
                 rows = self._sampler.stop()
                 self._sampler = None
             end_control_safely(self.robot, say=c.say)
+            record["timing"] = getattr(self.robot, "last_timing", None)
+            self.say_timing(record["timing"])
             self.stop_video()
             self.save_trial(stem, record, log, rows)
         return record
+
+    def say_timing(self, t: dict | None) -> None:
+        """One line on the 1 kHz loop of the torque session that just ended."""
+        if not t or not t.get("cycles"):
+            return
+        stale = 100.0 * t["stale_torque_cycles"] / t["cycles"]
+        self.console.say(
+            f"1 kHz loop: {t['cycles']} cycles, mean {t['mean_dt_ms']:.3f} ms, max {t['max_dt_ms']:.2f} ms, "
+            f"{t['late_cycles']} late (>1.5 ms), torques reused {stale:.0f}% of cycles, "
+            f"compute {t['compute_iterations']} iterations, min success rate {t['min_success_rate']:.3f}")
 
     def _required_note(self) -> str:
         while True:
