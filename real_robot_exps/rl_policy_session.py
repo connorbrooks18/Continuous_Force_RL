@@ -286,8 +286,8 @@ def add_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cage-rot-rad", type=float, default=0.5)
     p.add_argument("--allow-ood", action="store_true",
                    help="run even if the start pose is outside the training distribution")
-    p.add_argument("--max-torque-delta", type=float, default=1.0,
-                   help="torque rate limit, Nm per 1 kHz cycle (robot default 0.2; 1.0 ~ libfranka's own)")
+    p.add_argument("--max-torque-delta", type=float, default=0.2,
+                   help="torque rate limit, Nm per 1 kHz cycle (1.0 made the arm vibrate visibly, test04)")
     p.add_argument("--mock-gripper", action="store_true", help="mock the gripper (no ROS)")
     p.add_argument("--air-only", action="store_true",
                    help="fingers never move: grasp turns the air on, release turns it off")

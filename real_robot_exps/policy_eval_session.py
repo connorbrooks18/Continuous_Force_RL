@@ -30,6 +30,7 @@ import argparse
 import csv
 import dataclasses
 import hashlib
+import signal
 import sys
 import threading
 import time
@@ -431,19 +432,30 @@ class EvalSession:
             log.setdefault("end_reason", f"interrupted: {type(exc).__name__}: {exc}")
             raise
         finally:
-            if self._sampler is not None:
-                rows = self._sampler.stop()
-                self._sampler = None
-            end_control_safely(self.robot, say=c.say)
-            record["timing"] = getattr(self.robot, "last_timing", None)
-            khz = getattr(self.robot, "last_khz_log", None)
-            if khz is not None and len(khz):
-                log["khz"] = khz
-                log["raw_ft_t"] = khz[:, 0]
-                log["raw_ft"] = -khz[:, 1:7]  # obs sign (plant-on-robot), like state_force_torque
-            self.say_timing(record["timing"])
-            self.stop_video()
-            self.save_trial(stem, record, log, rows)
+            # Ctrl+C is ignored until the trial is saved: a second one while torque mode ends (and the
+            # 1 kHz log comes back) lost test04's data. The e-stop is unaffected.
+            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                c.say("Ending torque mode and saving the trial (Ctrl+C is ignored until saved)...")
+                if self._sampler is not None:
+                    rows = self._sampler.stop()
+                    self._sampler = None
+                try:
+                    end_control_safely(self.robot, say=c.say)
+                except Exception as exc:  # still save what was recorded
+                    c.say(f"!! ending torque mode failed: {exc}")
+                    log.setdefault("end_reason", f"end_control failed: {exc}")
+                record["timing"] = getattr(self.robot, "last_timing", None)
+                khz = getattr(self.robot, "last_khz_log", None)
+                if khz is not None and len(khz):
+                    log["khz"] = khz
+                    log["raw_ft_t"] = khz[:, 0]
+                    log["raw_ft"] = -khz[:, 1:7]  # obs sign (plant-on-robot), like state_force_torque
+                self.say_timing(record["timing"])
+                self.stop_video()
+                self.save_trial(stem, record, log, rows)
+            finally:
+                signal.signal(signal.SIGINT, previous)
         return record
 
     def say_timing(self, t: dict | None) -> None:

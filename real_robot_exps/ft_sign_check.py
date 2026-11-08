@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--control-rate-hz", type=float, default=60.0)
     p.add_argument("--cage-pos-m", type=float, default=0.12)
     p.add_argument("--cage-rot-rad", type=float, default=0.5)
-    p.add_argument("--max-torque-delta", type=float, default=1.0, help="torque rate limit, Nm per 1 kHz cycle")
+    p.add_argument("--max-torque-delta", type=float, default=0.2, help="torque rate limit, Nm per 1 kHz cycle")
     args = p.parse_args(argv)
 
     env = build_env(args, HarvestPolicy(str(Path(args.checkpoint).expanduser())))
