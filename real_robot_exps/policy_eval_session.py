@@ -454,7 +454,8 @@ class EvalSession:
         self.console.say(
             f"1 kHz loop: {t['cycles']} cycles, mean {t['mean_dt_ms']:.3f} ms, max {t['max_dt_ms']:.2f} ms, "
             f"{t['late_cycles']} late (>1.5 ms), torques reused {stale:.0f}% of cycles, "
-            f"compute {t['compute_iterations']} iterations, min success rate {t['min_success_rate']:.3f}")
+            f"compute {t['compute_iterations']} iterations, min success rate {t['min_success_rate']:.3f}, "
+            f"rate limit {t.get('max_torque_delta_nm', 0.2):g} Nm/ms")
 
     def _required_note(self) -> str:
         while True:

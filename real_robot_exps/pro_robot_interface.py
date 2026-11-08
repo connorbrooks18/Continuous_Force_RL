@@ -241,6 +241,9 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
         ControllerMode = plf.ControllerMode
 
         ft_ema_alpha = robot_cfg.get('ft_ema_alpha', 0.2)
+        # Torque-mode rate limit, Nm per 1 kHz cycle (no sim equivalent). The policy sessions loosen it:
+        # at 0.2 it saturated on most cycles and a ~25 Hz arm oscillation went with it (test03).
+        max_torque_delta = float(robot_cfg.get('max_torque_delta_nm', _MAX_TORQUE_DELTA))
         reset_duration_sec = robot_cfg.get('reset_duration_sec', 3.0)
 
         print(f"[COMM PROCESS] Started (PID={os.getpid()})")
@@ -437,13 +440,13 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
                         # Read target torques from shared memory (compute process writes these)
                         target_t = list(torque_shm[0:_SHM_TORQUE_SIZE])
 
-                        # Rate-limit toward target (_MAX_TORQUE_DELTA per 1kHz step)
+                        # Rate-limit toward target (max_torque_delta per 1kHz step)
                         for j in range(7):
                             delta = target_t[j] - cmd_torques[j]
-                            if delta > _MAX_TORQUE_DELTA:
-                                cmd_torques[j] += _MAX_TORQUE_DELTA
-                            elif delta < -_MAX_TORQUE_DELTA:
-                                cmd_torques[j] -= _MAX_TORQUE_DELTA
+                            if delta > max_torque_delta:
+                                cmd_torques[j] += max_torque_delta
+                            elif delta < -max_torque_delta:
+                                cmd_torques[j] -= max_torque_delta
                             else:
                                 cmd_torques[j] = target_t[j]
 
@@ -500,6 +503,7 @@ def _comm_process_fn(state_shm, torque_shm, cmd_queue, response_queue,
                     "stale_torque_cycles": n_stale,
                     "compute_iterations": int(torque_shm[_SHM_COMPUTE_SEQ]),
                     "min_success_rate": sr_min,
+                    "max_torque_delta_nm": max_torque_delta,
                 }, np.roll(khz_log, -khz_n, axis=0)[-min(khz_n, _KHZ_LOG_ROWS):] if khz_n > _KHZ_LOG_ROWS
                    else khz_log[:khz_n]))
 
