@@ -173,8 +173,9 @@ class PullSeries:
 
             self.robot = FrankaInterface(self.config, device="cpu")
         kp = float(self.plan["kp"])
+        kp_rot = float(self.plan.get("kp_rot", 40.0))
         gains = load_gains_from_config(self.config, "cpu")
-        self.gains = update_gains(gains, [kp, kp, kp, 30, 30, 30], "cpu")
+        self.gains = update_gains(gains, [kp, kp, kp, kp_rot, kp_rot, kp_rot], "cpu")
 
     # -- helpers ---------------------------------------------------------------
     def _snapshot(self, label: str, output: Path) -> dict:
@@ -361,11 +362,19 @@ class PullSeries:
             )
         collection_end = time.time()
 
-        # 5. back to the start pose (not recorded) and save
-        run_move(
-            self.robot, self.gains, self.start_pos, self.start_quat, self.start_joint_pos,
-            f"{label} return", prnt=False, manage_control=False,
-        )
+        # 5. back to the start pose (not recorded) and save. Retrace the stops: one
+        # full-distance step makes a velocity peak ~ distance * sqrt(kp) that trips
+        # the joint velocity limit at high stiffness.
+        for hold_idx in reversed(range(stops)):
+            amplitude = distance * float(hold_idx) / float(stops)
+            return_target = torch.as_tensor(
+                _pose_4x4_translated_along_direction(self.start_pose_4x4, pull_direction, amplitude)[:3, 3],
+                dtype=self.start_pos.dtype,
+            )
+            run_move(
+                self.robot, self.gains, return_target, self.start_quat, self.start_joint_pos,
+                f"{label} return #{hold_idx}", prnt=False, manage_control=False,
+            )
         self._hold_start(1.0)
         self._save_direction(
             direction, rows,
@@ -420,7 +429,7 @@ class PullSeries:
                 key: value.detach().cpu().tolist() if torch.is_tensor(value) else value
                 for key, value in self.gains.items()
             },
-            "robot_info": {"kp": float(plan["kp"])},
+            "robot_info": {"kp": float(plan["kp"]), "kp_rot": float(plan.get("kp_rot", 40.0))},
             "config_source": {
                 "path": str(plan["config_path"]),
                 "overrides": list(plan.get("overrides", [])),

@@ -55,6 +55,8 @@ DEFAULT_TRACKING_CONFIG = AT_TRACKING / "tracking_config.yaml"
 ROS_SETUP = "/opt/ros/humble/setup.bash"
 DEFAULT_ROS_WS = Path.home() / "connor" / "franka_ros2_ws"
 HANDEYE_DIR = Path.home() / ".ros2" / "easy_handeye2"
+MAX_PULL_DISTANCE_M = 0.10  # upper bound on the per-apple pull distance answer
+PULL_STOP_M = 0.01  # every pull stop is 1 cm, so the distance is a whole number of stops
 
 STEPS = (
     "notes",
@@ -167,9 +169,9 @@ MEASUREMENT_FIELDS = (
     ("stem", "diameter_mm", "Stem diameter", "mm", 0.5, 8.0, True),
     ("stem", "mass_g", "Stem mass (blank = not weighed)", "g", 0.01, 10.0, False),
     ("spur", "length_mm", "Spur length", "mm", 5.0, 400.0, True),
-    ("spur", "diameter_mm", "Spur diameter (at the tag)", "mm", 1.0, 30.0, True),
+    ("spur", "diameter_mm", "Spur diameter (at the clips)", "mm", 1.0, 30.0, True),
     ("spur", "mass_g", "Spur mass (blank = not weighed)", "g", 0.1, 300.0, False),
-    ("primary", "diameter_mm", "Branch diameter (at the tag)", "mm", 5.0, 200.0, True),
+    ("primary", "diameter_mm", "Branch diameter (at the clip)", "mm", 5.0, 200.0, True),
     ("primary", "length_mm", "Branch free length (blank = unknown)", "mm", 10.0, 5000.0, False),
 )
 # Used only when a part was not weighed; the values match the lab structures.json defaults.
@@ -374,23 +376,37 @@ def run_logged(cmd: list[str], log_path: Path, *, cwd: Path | None = None, env=N
         log.flush()
         process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         pending = ""
-        while True:
-            chunk = os.read(process.stdout.fileno(), 4096)
-            if not chunk:
-                break
-            text = chunk.decode("utf-8", errors="replace")
-            sys.stdout.write(text)
-            sys.stdout.flush()
-            pending += text
-            *lines, pending = pending.split("\n")
-            for line in lines:
-                if not is_log_noise(line):
-                    log.write(line + "\n")
-            log.flush()
+
+        def pump() -> None:
+            nonlocal pending
+            while True:
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                pending += text
+                *lines, pending = pending.split("\n")
+                for line in lines:
+                    if not is_log_noise(line):
+                        log.write(line + "\n")
+                log.flush()
+
+        interrupted = False
+        try:
+            pump()
+        except KeyboardInterrupt:
+            # The child got the same Ctrl-C; let it finish its own cleanup (field_pull opens the
+            # gripper and writes its status) before this process acts on the interrupt.
+            interrupted = True
+            pump()
         if pending and not is_log_noise(pending):
             log.write(pending + "\n")
         code = process.wait()
-        log.write(f"--- {now_utc()} exit {code}: {cmd[0]} {' '.join(cmd[1:4])}\n")
+        log.write(f"--- {now_utc()} exit {code}{' (Ctrl-C)' if interrupted else ''}: {cmd[0]} {' '.join(cmd[1:4])}\n")
+    if interrupted:
+        raise KeyboardInterrupt
     return code
 
 
@@ -423,6 +439,51 @@ def ros_env() -> dict[str, str]:
 # session and apple state
 # =============================================================================
 
+# =============================================================================
+# which tags are tracked
+# =============================================================================
+
+# Objects left out of the default selection (spare clips).
+NOT_TRACKED_BY_DEFAULT = ("Reserved",)
+
+
+def tracking_objects(path: Path) -> dict[str, list[int]]:
+    """Object name -> tag ids from a tracking_config.yaml, in tracker order."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return {
+        str(name): [int(tag["id"]) for tag in (spec or {}).get("tags", [])]
+        for name, spec in (raw.get("objects") or {}).items()
+    }
+
+
+def default_tags(objects: dict[str, list[int]]) -> list[int]:
+    return sorted(i for name, ids in objects.items() if name not in NOT_TRACKED_BY_DEFAULT for i in ids)
+
+
+def pull_stops(distance_m: float) -> int:
+    """Number of 1 cm stops in a pull of ``distance_m``."""
+    return max(1, int(round(float(distance_m) / PULL_STOP_M)))
+
+
+def parse_tag_ids(text: str, objects: dict[str, list[int]]) -> list[int]:
+    """'0, 1,5' -> [0, 1, 5]. Every id must be on an object; the Apple's tags are always added."""
+    try:
+        ids = {int(part) for part in str(text).replace(" ", ",").split(",") if part.strip()}
+    except ValueError:
+        raise ValueError(f"tag ids must be whole numbers separated by commas, got {text!r}") from None
+    known = {i for tag_ids in objects.values() for i in tag_ids}
+    unknown = sorted(ids - known)
+    if unknown:
+        raise ValueError(f"no object has tag {unknown} (tags: {sorted(known)})")
+    ids |= set(objects.get("Apple", []))
+    return sorted(ids)
+
+
+def names_for_tags(tag_ids: list[int], objects: dict[str, list[int]]) -> list[str]:
+    """Objects (in tracker order) that the selected tag ids track."""
+    return [name for name, ids in objects.items() if set(ids) & set(tag_ids)]
+
+
 class Session:
     def __init__(self, root: Path, name: str):
         self.name = name
@@ -441,10 +502,15 @@ class Session:
             "config_path": str(Path(args.config).resolve()),
             "config_sha256": sha256_file(Path(args.config)),
             "tracking_config_path": str(Path(args.tracking_config).resolve()),
+            # default tag selection for the first apple; later apples default to the previous one
+            "default_tags": (
+                parse_tag_ids(args.tags, tracking_objects(Path(args.tracking_config)))
+                if getattr(args, "tags", None) else None
+            ),
             "overrides": list(args.override),
             "kp": float(args.kp),
+            "kp_rot": float(args.kp_rot),
             "distance_m": float(args.distance),
-            "stops": int(args.stops),
             "hold_duration_s": float(args.hold),
             "settle_sec": float(args.settle),
             "slip_threshold_m": float(args.slip_threshold),
@@ -531,6 +597,10 @@ class Apple:
 # the per-apple workflow
 # =============================================================================
 
+class PullsStopped(RuntimeError):
+    """The operator stopped the pull series (Ctrl-C); the gripper is open and the grasp is pending."""
+
+
 class GripperRecovered(RuntimeError):
     """The gripper dropped out mid-step and was reconnected and tested.
 
@@ -546,6 +616,7 @@ class FieldSession:
         self.console = console or Console()
         self.session = Session(Path(args.data_root).expanduser(), args.session)
         self.detector: Proc | None = None
+        self._detector_tags: list[int] | None = None
         self.ros_ws = Path(args.ros_ws).expanduser()
         self._gripper_stack_proc: Proc | None = None
 
@@ -579,9 +650,74 @@ class FieldSession:
         if result.get("skipped"):
             apple.log(f"end-effector check for '{profile}' skipped by operator at {step}")
 
+    def tracking_objects(self, apple: Apple) -> dict[str, list[int]]:
+        config = apple.dir / "config" / "tracking_config.yaml"
+        return tracking_objects(config if config.exists() else Path(self.settings["tracking_config_path"]))
+
+    def default_tags_for(self, apple: Apple) -> list[int]:
+        """The previous apple's selection, else the session's --tags, else all but spare clips."""
+        objects = self.tracking_objects(apple)
+        known = {i for ids in objects.values() for i in ids}
+        for other in reversed(self.session.apple_ids()):
+            if other >= apple.id:
+                continue
+            tags = Apple(self.session, other).data.get("tracked_tags")
+            if tags and set(tags) <= known:
+                return list(tags)
+        if self.settings.get("default_tags"):
+            return list(self.settings["default_tags"])
+        return default_tags(objects)
+
+    def default_distance_for(self, apple: Apple) -> float:
+        """This apple's earlier answer, else the previous apple's, else the session's --distance."""
+        if apple.data.get("pull_distance_m") is not None:
+            return float(apple.data["pull_distance_m"])
+        for other in reversed(self.session.apple_ids()):
+            if other >= apple.id:
+                continue
+            distance = Apple(self.session, other).data.get("pull_distance_m")
+            if distance is not None:
+                return float(distance)
+        return float(self.settings["distance_m"])
+
+    def ask_pull_distance(self, apple: Apple, resuming: bool) -> float:
+        c = self.console
+        default = self.default_distance_for(apple)
+        if resuming and apple.data.get("pull_distance_m") is not None:
+            # one distance per apple: the remaining directions match the recorded ones
+            if "pull_stops" not in apple.data:
+                # recorded before stops were fixed at 1 cm: keep the session's stop count
+                apple.data["pull_stops"] = int(self.settings.get("stops") or pull_stops(default))
+                apple.save()
+            c.say(f"Pull distance for this apple: {default * 100:g} cm (kept from the recorded directions)")
+            return default
+        while True:
+            answer = c.ask(f"Pull distance for this apple [cm] [{default * 100:g}]: ").replace(",", ".")
+            try:
+                distance = float(answer) / 100.0 if answer else default
+            except ValueError:
+                c.say("  enter a number of centimetres")
+                continue
+            if not 0.0 < distance <= MAX_PULL_DISTANCE_M:
+                c.say(f"  must be in (0, {MAX_PULL_DISTANCE_M * 100:g}] cm")
+                continue
+            if abs(distance / PULL_STOP_M - pull_stops(distance)) > 1e-6:
+                c.say(f"  must be a whole number of {PULL_STOP_M * 100:g} cm stops")
+                continue
+            break
+        apple.data["pull_distance_m"] = distance
+        apple.data["pull_stops"] = pull_stops(distance)
+        apple.save()
+        apple.log(f"pull distance {distance * 100:g} cm")
+        return distance
+
     def start_detector(self, apple: Apple) -> None:
+        tags = apple.data.get("tracked_tags")
         if self.detector is not None and self.detector.alive():
-            return
+            if tags == self._detector_tags:
+                return
+            self.console.say(f"Tag selection changed to {tags}; restarting the detector.")
+            self.stop_detector()
         if self.args.no_detector:
             return
         if not apple.camera_to_base_path.exists():
@@ -599,9 +735,12 @@ class FieldSession:
             "--snapshot-dir", str(apple.request_dir),
             "--headless",
         ]
+        if tags:
+            cmd += ["--tags", ",".join(str(tag) for tag in tags)]
         if self.args.record_video:
             cmd.append("--record")
         self.detector = Proc("detector", cmd, apple.dir / "log.txt", cwd=AT_TRACKING)
+        self._detector_tags = tags
         apple.data["files"].setdefault("tracking", [])
         if str(output) not in apple.data["files"]["tracking"]:
             apple.data["files"]["tracking"].append(str(output))
@@ -616,11 +755,25 @@ class FieldSession:
         if not self.detector.alive():
             raise RuntimeError(f"Detector exited immediately; see {apple.dir / 'log.txt'}")
 
+    def stop_gripper_stack(self) -> None:
+        """Stop the gripper controller this session launched.
+
+        Its output is piped through this process (to filter log noise); left
+        running after this process exits, it would eventually block on that pipe,
+        hang, and keep UDP port 8888 from the next launch. The next session start
+        kills stray processes and relaunches anyway.
+        """
+        if self._gripper_stack_proc is not None:
+            self.console.say("Stopping the gripper controller...")
+            self._gripper_stack_proc.stop()
+            self._gripper_stack_proc = None
+
     def stop_detector(self) -> None:
         if self.detector is not None:
             self.console.say("Stopping the detector (writes the tracking file)...")
             self.detector.stop()
             self.detector = None
+            self._detector_tags = None
 
     def snapshot(self, apple: Apple, label: str) -> dict:
         from real_robot_exps.snapshot_geometry import request_snapshot
@@ -664,6 +817,18 @@ class FieldSession:
             c.say("Calibration skipped: using the static camera matrix.")
             return
 
+        previous = self._previous_calibration(apple)
+        if previous is not None:
+            calibration = previous.data["calibration"]
+            position = np.round(calibration.get("camera_position_in_base_m", []), 3).tolist()
+            if c.yes(
+                f"Use the camera calibration from {previous.id} (verdict {calibration.get('verdict')}, "
+                f"camera at {position} m)? Only if the camera has not moved.",
+                default=True,
+            ):
+                self._reuse_calibration(apple, previous)
+                return
+
         name = re.sub(r"[^A-Za-z0-9_]", "_", f"{self.session.name}_{apple.id}")
         c.say("Place the camera so the apple, spur and branch are in view (the arm must")
         c.say("also be able to show the ChArUco board to it).")
@@ -687,6 +852,35 @@ class FieldSession:
             self._release_board()
         apple.data["calibration"]["board_mount"] = "suction (air on, fingers in), gripper end-effector profile"
         apple.save()
+
+    def _previous_calibration(self, apple: Apple) -> Apple | None:
+        """The latest earlier apple with a real (not --skip-calibration) camera calibration."""
+        for other in reversed(self.session.apple_ids()):
+            if other >= apple.id:
+                continue
+            previous = Apple(self.session, other)
+            verdict = (previous.data.get("calibration") or {}).get("verdict")
+            if previous.camera_to_base_path.exists() and verdict not in (None, "SKIPPED"):
+                return previous
+        return None
+
+    def _reuse_calibration(self, apple: Apple, previous: Apple) -> None:
+        """Copy the previous apple's calib/ files; the camera has not moved since."""
+        calib_dir = apple.dir / "calib"
+        for source in sorted((previous.dir / "calib").iterdir()):
+            if source.is_file():
+                shutil.copy2(source, calib_dir / source.name)
+        camera_to_base = read_json(apple.camera_to_base_path)
+        camera_to_base.update({"reused_from": previous.id, "copied_utc": now_utc()})
+        write_json(apple.camera_to_base_path, camera_to_base)
+        apple.data["calibration"] = {**previous.data["calibration"], "reused_from": previous.id}
+        apple.save()
+        apple.log(f"camera calibration reused from {previous.id}")
+        position = np.asarray(camera_to_base["camera_to_base_4x4"], dtype=np.float64)[:3, 3]
+        self.console.say(
+            f"Calibration copied from {previous.id}. Camera optical centre in robot base: "
+            f"{np.round(position, 3).tolist()} m"
+        )
 
     def _run_calibration(self, apple: Apple, name: str, calib_dir: Path) -> None:
         c = self.console
@@ -991,8 +1185,24 @@ class FieldSession:
         c.say("Checking the gripper service...")
         self._gripper_call(GRAB_SERVICE, False, "open gripper")
         c.say("Gripper open.")
-        c.say("Place the tags, each facing the camera:  Branch = tag 0,  Spur = tag 1,  Apple = tag 2")
-        c.say("(tags sit on the surface; compile moves them inward by the measured radius).")
+        objects = self.tracking_objects(apple)
+        c.say("Tags: " + ",  ".join(f"{name} = tag {'/'.join(map(str, ids))}" for name, ids in objects.items()))
+        default = self.default_tags_for(apple)
+        while True:
+            answer = c.ask(f"Tags on this apple (ids, comma-separated) [{','.join(map(str, default))}]: ")
+            try:
+                tags = parse_tag_ids(answer, objects) if answer else default
+                break
+            except ValueError as exc:
+                c.say(f"  {exc}")
+        names = names_for_tags(tags, objects)
+        apple.data["tracked_tags"] = tags
+        apple.data["tracked_names"] = names
+        apple.save()
+        apple.log(f"tracked tags {tags} ({', '.join(names)})")
+        c.say("Place the tags, each facing the camera:  "
+              + ",  ".join(f"{name} = tag {'/'.join(str(i) for i in objects[name] if i in tags)}" for name in names))
+        c.say("(clip offsets end on the surface; compile adds the measured radius except where the config says not to).")
         c.enter("Tags placed and facing the camera")
 
     def step_snapshots(self, apple: Apple) -> None:
@@ -1000,7 +1210,7 @@ class FieldSession:
         self.start_detector(apple)
         for label, prompt in (
             ("under_gravity", "Let the apple hang naturally under gravity (hands off)"),
-            ("lengthened", "Stretch the structure so the branch->spur->apple segments are straight"),
+            ("lengthened", "Stretch the structure so the branch->spur->stem->apple segments are straight"),
         ):
             while True:
                 c.enter(prompt)
@@ -1028,11 +1238,12 @@ class FieldSession:
         self._gripper_call(GRAB_SERVICE, True, "close gripper")
         time.sleep(2.0)
         if not c.yes("Is the apple held firmly?", default=True):
-            raise RuntimeError("grasp not accepted; open the gripper and repeat the grasp step")
+            self._gripper_call(GRAB_SERVICE, False, "open gripper")
+            raise RuntimeError("grasp not accepted; gripper opened, repeat the grasp step")
         self._grasp_tag_check(apple)
 
     def _grasp_tag_check(self, apple: Apple) -> None:
-        """With the apple held, all three tags must be visible, or the pulls can't be compiled."""
+        """With the apple held, every tracked tag must be visible, or the pulls can't be compiled."""
         if self.args.no_detector:
             return
         c = self.console
@@ -1045,7 +1256,8 @@ class FieldSession:
             missing = [name for name, count in counts.items() if not count] or ["(see error)"]
             c.say(f"!! With the apple held, the camera does not see every tag: {exc}")
         if not missing:
-            c.say(f"Tag check with the apple held: OK ({snapshot.get('camera_frame_count', 0)} frames, all 3 tags)")
+            n_tags = len(apple.data.get("tracked_names") or snapshot.get("tracked_names") or ())
+            c.say(f"Tag check with the apple held: OK ({snapshot.get('camera_frame_count', 0)} frames, all {n_tags} tags)")
             apple.data["grasp_tag_check"] = {"ok": True, "utc": now_utc()}
             apple.save()
             return
@@ -1072,8 +1284,10 @@ class FieldSession:
             "config_path": str(apple.dir / "config" / "robot_config.yaml"),
             "overrides": self.overrides(),
             "kp": s["kp"],
-            "distance_m": s["distance_m"],
-            "stops": s["stops"],
+            # sessions created before kp_rot existed were pulled at 40 Nm/rad
+            "kp_rot": s.get("kp_rot", 40.0),
+            "distance_m": float(apple.data.get("pull_distance_m", s["distance_m"])),
+            "stops": int(apple.data.get("pull_stops") or pull_stops(apple.data.get("pull_distance_m", s["distance_m"]))),
             "hold_duration_s": s["hold_duration_s"],
             "settle_sec": s["settle_sec"],
             "slip_threshold_m": s["slip_threshold_m"],
@@ -1102,8 +1316,9 @@ class FieldSession:
         s = self.settings
         done = set(apple.step("pulls").get("completed_directions", []))
         remaining = [d for d in s["directions"] if d["index"] not in done]
-        c.say(f"Plan: {len(remaining)} direction(s), {s['distance_m'] * 100:.1f} cm in {s['stops']} stops, "
-              f"kp={s['kp']:g}, {s['hold_duration_s']:g} s holds, {s['settle_sec']:g} s settle between directions")
+        distance = self.ask_pull_distance(apple, resuming=bool(done))
+        c.say(f"Plan: {len(remaining)} direction(s), {distance * 100:.1f} cm in {apple.data['pull_stops']} stops, "
+              f"kp={s['kp']:g} N/m, kp_rot={s.get('kp_rot', 40.0):g} Nm/rad, {s['hold_duration_s']:g} s holds, {s['settle_sec']:g} s settle between directions")
         for d in remaining:
             c.say(f"  d{d['index']:02d}: theta={d['theta']:.2f} phi={d['phi']:.2f} {d.get('name', '')}")
         if done:
@@ -1117,10 +1332,16 @@ class FieldSession:
         write_json(plan_path, plan)
         status_path = Path(plan["status_path"])
         status_path.unlink(missing_ok=True)
-        code = run_logged(
-            [sys.executable, "-m", "real_robot_exps.field_pull", "--plan", str(plan_path)],
-            apple.dir / "log.txt", cwd=REPO_ROOT,
-        )
+        interrupted = False
+        try:
+            code = run_logged(
+                [sys.executable, "-m", "real_robot_exps.field_pull", "--plan", str(plan_path)],
+                apple.dir / "log.txt", cwd=REPO_ROOT,
+            )
+        except KeyboardInterrupt:
+            # Stopped between (or during) directions: field_pull has opened the gripper, so
+            # record what was done and go back to the grasp instead of quitting the session.
+            interrupted, code = True, 1
         status = read_json(status_path, {}) or {}
         completed = sorted(done | set(status.get("completed_directions", [])))
         apple.step("pulls")["completed_directions"] = completed
@@ -1131,10 +1352,14 @@ class FieldSession:
         if code != 0 or status.get("aborted"):
             # field_pull opened the gripper, so the next attempt needs a new grasp.
             apple.mark("grasp", "pending", reason="pull series aborted; gripper was opened")
+            if interrupted:
+                raise PullsStopped(
+                    f"pulls stopped with Ctrl-C; gripper was opened. Recorded directions: {completed}."
+                )
             if "User stopped" in str(status.get("error", "")):
                 c.say("!! The robot is in user stop: release the stop button (and unlock in Desk if "
                       "needed) before the new grasp.")
-            raise RuntimeError(
+            raise PullsStopped(
                 f"pull series stopped ({status.get('error', f'exit {code}')}); gripper was opened. "
                 f"Recorded directions: {completed}. Re-grasp and resume to continue."
             )
@@ -1153,8 +1378,8 @@ class FieldSession:
         ]
         if not robots:
             raise RuntimeError("no pull recordings to baseline")
-        c.say("The baseline replays every pull with nothing held. The gripper closes empty")
-        c.say("at the grasp pose, so the apple must be out of the gripper's path.")
+        c.say("The baseline replays every pull with nothing held and the gripper open,")
+        c.say("so the apple must be out of the gripper's path.")
         c.enter("Gripper open and clear of the apple (cut it or move it aside)")
         self.check_ee(apple, "gripper", "baseline")
         failed = []
@@ -1167,7 +1392,7 @@ class FieldSession:
                 "--actual-robot", str(files["robot"]),
                 "--output", str(files["baseline"]),
                 "--config", str(apple.dir / "config" / "robot_config.yaml"),
-                "--gripper", "closed",
+                "--gripper", "open",
             ]
             for override in self.overrides():
                 cmd += ["--override", override]
@@ -1224,6 +1449,17 @@ class FieldSession:
                 except (KeyboardInterrupt, EOFError):
                     apple.mark(name, "failed", error="interrupted")
                     raise
+                except PullsStopped as exc:
+                    apple.mark(name, "failed", error=f"PullsStopped: {exc}")
+                    c.say(f"\n!! {exc}")
+                    choice = c.choose(
+                        "What now?",
+                        {"g": "re-grasp the apple and pull the remaining directions", "q": "quit"},
+                        default="g",
+                    )
+                    if choice == "q":
+                        return False
+                    continue
                 except GripperRecovered as exc:
                     apple.mark(name, "failed", error=f"GripperRecovered: {exc}")
                     c.say(f"\nGripper reconnected: restarting step '{name}' from the beginning.")
@@ -1394,9 +1630,14 @@ def build_parser() -> argparse.ArgumentParser:
     # session settings (fixed when the session is created)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--tracking-config", default=str(DEFAULT_TRACKING_CONFIG))
+    parser.add_argument("--tags", default=None,
+                        help="Default tag ids for the first apple, e.g. 0,1,2,3,5 (each apple is asked; "
+                             "later apples default to the previous one). Default: all but Reserved")
     parser.add_argument("--directions", default=str(DEFAULT_DIRECTIONS))
     parser.add_argument("--override", action="append", default=[], help="Robot config override key.path=value")
-    parser.add_argument("--kp", type=float, default=100.0)
+    parser.add_argument("--kp", type=float, default=100.0, help="Translational stiffness [N/m]")
+    parser.add_argument("--kp-rot", type=float, default=10.0,
+                        help="Rotational stiffness [Nm/rad]; 40 made the wrist oscillate under load")
     parser.add_argument("--distance", type=float, default=0.04, help="Default pull distance [m]; each apple is asked (later apples default to the previous one)")
     parser.add_argument("--hold", type=float, default=1.0, help="Hold duration per stop [s]")
     parser.add_argument("--settle", type=float, default=5.0, help="Settle time at the start pose before each direction [s]")
@@ -1436,7 +1677,8 @@ def main(argv: list[str] | None = None) -> None:
             moved = supersede_for_redo(apple, step)
             apple.mark(step, "pending", reason="--redo")
             print(f"{args.apple}: {step} will be re-run"
-                  + (f" (moved {len(moved)} old file(s) to {moved[0].parent.name}/)" if moved else ""))
+                  + (f" (moved {len(moved)} old file(s) to {moved[0].relative_to(apple.dir).parts[0]}/)"
+                     if moved else ""))
     if args.list:
         field.list_apples()
         return
@@ -1471,6 +1713,8 @@ def main(argv: list[str] | None = None) -> None:
             + (f" --data-root {args.data_root}" if args.data_root != "~/field_data" else "")
         )
         sys.exit(130)
+    finally:
+        field.stop_gripper_stack()
 
 
 if __name__ == "__main__":
